@@ -915,7 +915,7 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
 
       <SettingsListItem
         title="Minimum score floor"
-        description="Drop low-relevance hits below this reranker/final score (0–1). Leave blank to disable."
+        description="Drop low-relevance hits below this final ranking score (0–1). Leave blank to disable."
         control={
           <NumberUnitInput
             value={minScore}

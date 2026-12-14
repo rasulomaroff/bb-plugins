@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   enrichRecallQuery,
@@ -9,41 +10,41 @@ import {
 } from "../core/recall-pipeline.js";
 import { parseThreadOverrides, resolveThreadConfig } from "../core/routing.js";
 import type { ServerRegistry } from "../core/servers.js";
-import type { HindsightStore } from "../core/store.js";
+import type { HindsightStore, StoredRecallJob } from "../core/store.js";
 import {
   REALTIME_CHANNELS,
-  type AutoRecallConfig,
   type GlobalDefaults,
   type HindsightBudget,
-  type HindsightServerSummary,
   type RecallLogEntry,
 } from "../shared/types.js";
 
 /**
- * Phase 3 Auto-Recall & Auto-Reflect lifecycle hooks.
+ * Durable SQLite-backed Auto-Recall & Auto-Reflect lifecycle hooks.
  *
- * Uses BB's exact native two-step admission protocol:
- * 1. `bb.experimental_hooks.on("message.dispatch")` holds eligible turns briefly
- *    with `{ action: "wait", reason: ... }` when memory is ready to attach or a
- *    bounded join/sync wait is requested.
- * 2. `bb.events.on("message.queued")` attaches a `visibility: "agent-only"`
- *    `<hindsight-memory>` block via `bb.sdk.threads.queuedMessages.update`, logs
- *    the run to SQLite `recall_log`, and ALWAYS calls `recheck("message.dispatch")`
- *    in `finally` so user messages can never become stuck in queue.
- * 3. In default **Async Background (`prewarmed`)** mode:
- *    - Slow recalls are NEVER aborted by the turn wait cap (`joinTimeoutMs`, default 3s).
- *    - If a background recall is already cached, the turn injects immediately (~1 ms).
- *    - If a background recall is still running or starts on Turn 1, the turn waits
- *      at most `joinTimeoutMs` (0 ms = zero blocking). Fast banks attach on Turn 1;
- *      slower banks let the turn proceed without blocking while the HTTP call finishes
- *      in the background and caches for Turn 2.
- *    - On `thread.idle`, a fresh background recall warms context for the next turn.
+ * Uses BB's native two-step admission protocol backed by SQLite `recall_jobs`
+ * and a managed `recall-queue-worker` background service:
+ * 1. `bb.experimental_hooks.on("message.dispatch")` holds eligible `start-turn`
+ *    user messages ONLY when `ctx.thread.status !== "active"` (never while BB is
+ *    merely parking a follow-up on `thread-busy`).
+ * 2. Waiting queued messages (`waitingOn.kind !== "plugin"`) are persisted as
+ *    isolated `qmsg:<queuedMessageId>` jobs in SQLite `recall_jobs` with
+ *    `allowMidTurnSteer = false` so multiple queued messages warm concurrently
+ *    for their own exact prompt without stealing each other's memories or
+ *    interrupting the active turn.
+ * 3. Completed pre-warms are stored in SQLite (`status = "ready"`), survive
+ *    plugin reloads and BB restarts, and are claimed atomically (`ready → consumed`)
+ *    when their message actually dispatches (~1 ms attach).
+ * 4. On startup/reload, `recall-queue-worker` recovers interrupted jobs and
+ *    reconciles with `bb.sdk.threads.queue.list()` so held rows are never stranded
+ *    and waiting rows resume warming automatically.
  */
 
 const MIN_RECALL_TEXT_CHARS = 3;
 const MAX_TRACKED_QUEUED_IDS = 512;
 const PREWARM_TTL_MS = 10 * 60 * 1000;
-const MAX_PREWARM_THREADS = 64;
+const MAX_PROMPT_HISTORY_THREADS = 128;
+const MAX_CONCURRENT_RECALL_JOBS = 3;
+const WORKER_SWEEP_INTERVAL_MS = 15_000;
 
 export interface AutoRecallSurfaceDeps {
   bb: BbPluginApi;
@@ -58,55 +59,40 @@ export interface AutoRecallSurfaceDeps {
   }>;
 }
 
-interface PrewarmedCacheEntry {
-  result: RecallPipelineOutput;
-  createdAtMs: number;
-  banksKey: string;
-  /** SQLite `recall_log.id` updated in place when injected, replaced, or expired. */
-  logId: number | null;
-  /** Non-null when pre-warmed specifically for a waiting queued message. */
-  forQueuedMessageId: string | null;
-}
+type QueuedMessageEntry = Awaited<
+  ReturnType<BbPluginApi["sdk"]["threads"]["queue"]["list"]>
+>[number];
 
-interface InFlightPrewarm {
-  promise: Promise<RecallPipelineOutput | null>;
-  banksKey: string;
+interface InFlightHandle {
+  slotKey: string;
   generation: number;
-  startedAtMs: number;
-  consumedInline: boolean;
-  /**
-   * Only true once this warm belongs to the currently active turn (never true while
-   * warming for a queued message waiting behind a busy turn or an idle prewarm).
-   */
-  allowMidTurnSteer: boolean;
-  /** Non-null when pre-warmed specifically for a waiting queued message. */
-  forQueuedMessageId: string | null;
-  /** SQLite `recall_log.id` created when warming started and updated in place on completion. */
   logId: number | null;
+  startedAtMs: number;
+  /**
+   * Exclusive handoff callback set while an active turn is synchronously waiting
+   * up to `joinTimeoutMs`. When non-null at pipeline completion, the worker hands
+   * the result directly to the waiter and skips background cache/steer delivery —
+   * eliminating any race between inline attach and background completion.
+   */
+  inlineJoinResolver: ((result: RecallPipelineOutput | null) => void) | null;
 }
 
 const JOIN_TIMEOUT_SENTINEL = Symbol("join-timeout");
 
-function raceWithJoinCap<T>(
-  promise: Promise<T>,
-  waitMs: number,
-): Promise<T | typeof JOIN_TIMEOUT_SENTINEL> {
-  if (waitMs <= 0) {
-    return Promise.resolve(JOIN_TIMEOUT_SENTINEL);
+function hashPromptText(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 24);
+}
+
+function parseStoredResult(resultJson: string | null): RecallPipelineOutput | null {
+  if (!resultJson) return null;
+  try {
+    const parsed = JSON.parse(resultJson) as RecallPipelineOutput;
+    if (!parsed || typeof parsed !== "object") return null;
+    if (!Array.isArray(parsed.banks) || !Array.isArray(parsed.items)) return null;
+    return parsed;
+  } catch {
+    return null;
   }
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => resolve(JOIN_TIMEOUT_SENTINEL), waitMs);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
 }
 
 function formatMidTurnSteerBlock(formattedText: string): string {
@@ -125,16 +111,35 @@ function formatMidTurnSteerBlock(formattedText: string): string {
   return `${note}\n\n${formattedText}`;
 }
 
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
   const { bb, store, registry, readSettings } = deps;
 
   let disposed = false;
+  let startupRecovered = false;
   const completedQueuedIds = new Set<string>();
   const inFlightQueuedIds = new Set<string>();
   const lastVisiblePromptByThread = new Map<string, string>();
-  const prewarmCache = new Map<string, PrewarmedCacheEntry>();
-  const inFlightPrewarms = new Map<string, InFlightPrewarm>();
-  const prewarmGeneration = new Map<string, number>();
+  // Ephemeral in-memory join handles for jobs currently executing HTTP recall.
+  // All durable state (queued jobs, ready cached results, generations) lives in SQLite `recall_jobs`.
+  const inFlightHandles = new Map<string, InFlightHandle>();
+
+  const threadSlotKey = (threadId: string) => `thread:${threadId}`;
+  const queuedSlotKey = (queuedMessageId: string) => `qmsg:${queuedMessageId}`;
 
   function markQueuedCompleted(id: string): void {
     completedQueuedIds.add(id);
@@ -148,7 +153,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     if (!text.trim()) return;
     lastVisiblePromptByThread.delete(threadId);
     lastVisiblePromptByThread.set(threadId, text);
-    if (lastVisiblePromptByThread.size > MAX_PREWARM_THREADS * 2) {
+    if (lastVisiblePromptByThread.size > MAX_PROMPT_HISTORY_THREADS) {
       const oldest = lastVisiblePromptByThread.keys().next().value;
       if (oldest !== undefined) lastVisiblePromptByThread.delete(oldest);
     }
@@ -168,59 +173,6 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     }
   }
 
-  function setPrewarmCache(threadId: string, entry: PrewarmedCacheEntry): void {
-    const previous = prewarmCache.get(threadId);
-    if (previous && previous.logId !== null && previous.logId !== entry.logId) {
-      markLogStatus(previous.logId, threadId, { status: "superseded" });
-    }
-    prewarmCache.delete(threadId);
-    prewarmCache.set(threadId, entry);
-    if (prewarmCache.size > MAX_PREWARM_THREADS) {
-      const oldestKey = prewarmCache.keys().next().value;
-      if (oldestKey !== undefined) {
-        const evicted = prewarmCache.get(oldestKey);
-        prewarmCache.delete(oldestKey);
-        if (evicted?.logId != null) {
-          markLogStatus(evicted.logId, oldestKey, { status: "superseded" });
-        }
-      }
-    }
-  }
-
-  function hasFreshPrewarm(threadId: string, banksKey: string): boolean {
-    const cached = prewarmCache.get(threadId);
-    if (!cached) return false;
-    if (Date.now() - cached.createdAtMs > PREWARM_TTL_MS) {
-      prewarmCache.delete(threadId);
-      markLogStatus(cached.logId, threadId, { status: "expired" });
-      return false;
-    }
-    if (cached.banksKey !== banksKey) {
-      prewarmCache.delete(threadId);
-      markLogStatus(cached.logId, threadId, { status: "superseded" });
-      return false;
-    }
-    return true;
-  }
-
-  function consumeFreshPrewarm(
-    threadId: string,
-    banksKey: string,
-  ): PrewarmedCacheEntry | null {
-    const cached = prewarmCache.get(threadId);
-    if (!cached) return null;
-    prewarmCache.delete(threadId);
-    if (Date.now() - cached.createdAtMs > PREWARM_TTL_MS) {
-      markLogStatus(cached.logId, threadId, { status: "expired" });
-      return null;
-    }
-    if (cached.banksKey !== banksKey) {
-      markLogStatus(cached.logId, threadId, { status: "superseded" });
-      return null;
-    }
-    return cached;
-  }
-
   function resolveExcludeThreadIds(thread: {
     id: string;
     originKind?: string | null;
@@ -231,241 +183,6 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       ids.push(thread.sourceThreadId);
     }
     return ids;
-  }
-
-  function startBackgroundRecall(args: {
-    threadId: string;
-    excludeThreadIds?: readonly string[];
-    query: string;
-    targets: readonly RecallTarget[];
-    servers: readonly HindsightServerSummary[];
-    config: AutoRecallConfig;
-    logWhenReady: boolean;
-    /** Whether completing while the thread is active may send an agent-only mid-turn steer. */
-    allowMidTurnSteer?: boolean;
-    /** Non-null when pre-warming ahead of a queued message waiting behind a busy turn. */
-    forQueuedMessageId?: string | null;
-  }): InFlightPrewarm {
-    const { threadId, excludeThreadIds, query, targets, servers, config } = args;
-    const banksKey = targets.map((t) => t.bankRef).join(",");
-    const forQueuedMessageId = args.forQueuedMessageId ?? null;
-    const allowMidTurnSteer = args.allowMidTurnSteer ?? (forQueuedMessageId === null);
-
-    // Mark any prior in-flight warm for this thread as superseded before launching a new one.
-    const priorInFlight = inFlightPrewarms.get(threadId);
-    if (priorInFlight && priorInFlight.logId !== null) {
-      markLogStatus(priorInFlight.logId, threadId, { status: "superseded" });
-    }
-
-    const nextGen = (prewarmGeneration.get(threadId) ?? 0) + 1;
-    prewarmGeneration.set(threadId, nextGen);
-
-    const recentMemoryIds = store.getRecentInjectedMemoryIds(
-      threadId,
-      config.dedupeWindowTurns,
-    );
-
-    // Create ONE lifecycle row for this recall job; all later transitions update it in place.
-    let logId: number | null = null;
-    if (args.logWhenReady) {
-      try {
-        const created = store.appendRecallLog({
-          threadId,
-          queuedMessageId: forQueuedMessageId,
-          mode: "prewarmed",
-          budget: config.budget,
-          query,
-          banks: targets.map((t) => t.bankRef),
-          injectedCount: 0,
-          dedupedCount: 0,
-          droppedLowScoreCount: 0,
-          latencyMs: 0,
-          warmLatencyMs: null,
-          status: "warming",
-          error: null,
-          items: [],
-          formattedText: null,
-        });
-        logId = created.id;
-        bb.realtime.publish(REALTIME_CHANNELS.RECALL_LOG_UPDATED, { threadId });
-      } catch {
-        logId = null;
-      }
-    }
-
-    const handle: InFlightPrewarm = {
-      promise: Promise.resolve(null),
-      banksKey,
-      generation: nextGen,
-      startedAtMs: Date.now(),
-      consumedInline: false,
-      allowMidTurnSteer,
-      forQueuedMessageId,
-      logId,
-    };
-
-    const httpTimeoutMs = Math.max(config.timeoutMs, 35_000);
-    handle.promise = runRecallPipeline({
-      query,
-      targets,
-      servers,
-      config,
-      threadId,
-      excludeThreadIds,
-      effectiveMode: "prewarmed",
-      recentMemoryIds,
-      httpTimeoutMs,
-    })
-      .then(async (result) => {
-        if (disposed || prewarmGeneration.get(threadId) !== nextGen) {
-          markLogStatus(handle.logId, threadId, { status: "superseded" });
-          return null;
-        }
-        if (!handle.consumedInline) {
-          let steeredMidTurn = false;
-          let injectedAt: string | null = null;
-          const liveConfig = store.getAutoRecallConfig();
-
-          if (
-            result.formattedText &&
-            handle.allowMidTurnSteer &&
-            liveConfig.injectMidTurnSteer
-          ) {
-            try {
-              const liveThread = await bb.sdk.threads.get({ threadId });
-              if (
-                !disposed &&
-                prewarmGeneration.get(threadId) === nextGen &&
-                !handle.consumedInline &&
-                handle.allowMidTurnSteer &&
-                liveThread.status === "active"
-              ) {
-                const steerRes = await bb.sdk.threads.send({
-                  threadId,
-                  mode: "steer",
-                  originPluginId: bb.pluginId,
-                  input: [
-                    {
-                      type: "text",
-                      text: formatMidTurnSteerBlock(result.formattedText),
-                      mentions: [],
-                      visibility: "agent-only",
-                    },
-                  ],
-                });
-                if (steerRes.delivery === "sent") {
-                  steeredMidTurn = true;
-                  injectedAt = new Date().toISOString();
-                  bb.log.debug(
-                    `Injected background Hindsight memory mid-turn via steer for ${threadId} (${result.injectedCount} items, ${result.latencyMs}ms)`,
-                  );
-                }
-              }
-            } catch (steerErr) {
-              // Expected if the turn finished right before send or the provider doesn't support steer:
-              // fall back cleanly to "Ready for next turn".
-              bb.log.debug(
-                `Mid-turn steer unavailable for ${threadId}; keeping warmed memory for next turn (${steerErr instanceof Error ? steerErr.message : String(steerErr)})`,
-              );
-            }
-          }
-
-          if (disposed || prewarmGeneration.get(threadId) !== nextGen) {
-            if (!steeredMidTurn) {
-              markLogStatus(handle.logId, threadId, { status: "superseded" });
-            }
-            return null;
-          }
-
-          const nextStatus: RecallLogEntry["status"] = steeredMidTurn
-            ? "steered"
-            : result.formattedText
-              ? "prewarmed"
-              : result.status === "error"
-                ? "error"
-                : "empty";
-
-          if (result.formattedText && !steeredMidTurn) {
-            setPrewarmCache(threadId, {
-              result,
-              createdAtMs: Date.now(),
-              banksKey,
-              logId: handle.logId,
-              forQueuedMessageId: handle.forQueuedMessageId,
-            });
-          }
-
-          if (handle.logId !== null) {
-            markLogStatus(handle.logId, threadId, {
-              query: result.query || query,
-              banks: result.banks,
-              injectedCount: result.injectedCount,
-              dedupedCount: result.dedupedCount,
-              droppedLowScoreCount: result.droppedLowScoreCount,
-              latencyMs: result.latencyMs,
-              warmLatencyMs: result.latencyMs,
-              status: nextStatus,
-              error: result.error,
-              items: result.items,
-              formattedText: result.formattedText,
-              injectedAt,
-            });
-          } else if (args.logWhenReady || steeredMidTurn || result.status === "error") {
-            try {
-              const created = store.appendRecallLog({
-                threadId,
-                queuedMessageId: null,
-                mode: "prewarmed",
-                budget: config.budget,
-                query: result.query || query,
-                banks: result.banks,
-                injectedCount: result.injectedCount,
-                dedupedCount: result.dedupedCount,
-                droppedLowScoreCount: result.droppedLowScoreCount,
-                latencyMs: result.latencyMs,
-                warmLatencyMs: result.latencyMs,
-                status: nextStatus,
-                error: result.error,
-                items: result.items,
-                formattedText: result.formattedText,
-                injectedAt,
-              });
-              if (result.formattedText && !steeredMidTurn) {
-                const cached = prewarmCache.get(threadId);
-                if (cached && cached.logId === null) cached.logId = created.id;
-              }
-              bb.realtime.publish(REALTIME_CHANNELS.RECALL_LOG_UPDATED, {
-                threadId,
-              });
-            } catch {
-              // Never fail background warm completion due to logging.
-            }
-          }
-          bb.log.debug(
-            `Background Hindsight warm finished for ${threadId}: ${nextStatus} (${result.injectedCount} items, ${result.latencyMs}ms)`,
-          );
-        }
-        return result;
-      })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        markLogStatus(handle.logId, threadId, {
-          status: "error",
-          error: msg,
-          latencyMs: Math.max(0, Date.now() - handle.startedAtMs),
-        });
-        bb.log.debug(`Background Hindsight warm failed for ${threadId}: ${msg}`);
-        return null;
-      })
-      .finally(() => {
-        const current = inFlightPrewarms.get(threadId);
-        if (current && current.generation === nextGen) {
-          inFlightPrewarms.delete(threadId);
-        }
-      });
-
-    inFlightPrewarms.set(threadId, handle);
-    return handle;
   }
 
   async function buildDefaults(): Promise<GlobalDefaults> {
@@ -492,8 +209,10 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     const targets: RecallTarget[] = [];
     const seen = new Set<string>();
     for (const ref of bankRefs) {
+      const trimmed = ref.trim();
+      if (!trimmed) continue;
       try {
-        const resolved = registry.resolveBankTarget(ref);
+        const resolved = registry.resolveBankTarget(trimmed);
         if (disabledBanks.has(resolved.bankRef)) continue;
         if (seen.has(resolved.bankRef)) continue;
         seen.add(resolved.bankRef);
@@ -562,169 +281,429 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     };
   }
 
-  // 1. Admission hook: hold eligible start-turn user messages only when needed.
-  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
-    if (ctx.initiator === "system") return { action: "proceed" };
-    if (ctx.attempt !== "start-turn") return { action: "proceed" };
+  function enqueueDurableRecallJob(args: {
+    slotKey: string;
+    threadId: string;
+    queuedMessageId: string | null;
+    excludeThreadIds: readonly string[];
+    query: string;
+    visibleText: string;
+    banksKey: string;
+    bankRefs: readonly string[];
+    allowMidTurnSteer: boolean;
+    storeInThreadSlot: boolean;
+    forceRequeue?: boolean;
+  }): { job: StoredRecallJob; enqueued: boolean } {
+    const contentHash = hashPromptText(args.visibleText || args.query);
+    const existing = store.getRecallJob(args.slotKey);
+    const nowIso = new Date().toISOString();
 
-    if (hasInjectedMemoryBlock(ctx.input.blocks)) {
-      return { action: "proceed" };
-    }
     if (
-      ctx.queuedMessages.length > 0 &&
-      ctx.queuedMessages.every((qm) => completedQueuedIds.has(qm.id))
+      !args.forceRequeue &&
+      existing &&
+      (existing.status === "pending" ||
+        existing.status === "running" ||
+        existing.status === "ready") &&
+      existing.expiresAt > nowIso &&
+      existing.banksKey === args.banksKey &&
+      existing.contentHash === contentHash
     ) {
-      return { action: "proceed" };
+      if (existing.status === "pending") {
+        kickWorker();
+      }
+      return { job: existing, enqueued: false };
     }
 
-    const visibleText = extractVisibleUserText(ctx.input.blocks);
-    if (visibleText.length < MIN_RECALL_TEXT_CHARS) {
-      return { action: "proceed" };
-    }
-
+    const config = store.getAutoRecallConfig();
+    let logId: number | null = null;
     try {
-      const providerId =
-        ctx.requestedExecution.providerId ?? ctx.thread.providerId ?? null;
-      const { resolved, oneShotRecall, targets } = await resolveEligibilityForThread({
-        threadId: ctx.thread.id,
-        projectId: ctx.thread.projectId ?? null,
-        providerId,
+      const created = store.appendRecallLog({
+        threadId: args.threadId,
+        queuedMessageId: args.queuedMessageId,
+        mode: "prewarmed",
+        budget: config.budget,
+        query: args.query,
+        banks: [...args.bankRefs],
+        injectedCount: 0,
+        dedupedCount: 0,
+        droppedLowScoreCount: 0,
+        latencyMs: 0,
+        warmLatencyMs: null,
+        status: "warming",
+        error: null,
+        items: [],
+        formattedText: null,
       });
+      logId = created.id;
+      bb.realtime.publish(REALTIME_CHANNELS.RECALL_LOG_UPDATED, {
+        threadId: args.threadId,
+      });
+    } catch {
+      logId = null;
+    }
 
-      if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
-        return { action: "proceed" };
-      }
+    const { job, enqueued, supersededLogId } = store.upsertRecallJob({
+      slotKey: args.slotKey,
+      threadId: args.threadId,
+      queuedMessageId: args.queuedMessageId,
+      banksKey: args.banksKey,
+      contentHash,
+      query: args.query,
+      excludeThreadIds: args.excludeThreadIds,
+      allowMidTurnSteer: args.allowMidTurnSteer,
+      storeInThreadSlot: args.storeInThreadSlot,
+      logId,
+      ttlMs: PREWARM_TTL_MS,
+      forceRequeue: args.forceRequeue,
+    });
 
-      const config = store.getAutoRecallConfig();
-      const banksKey = targets.map((t) => t.bankRef).join(",");
+    if (supersededLogId !== null) {
+      markLogStatus(supersededLogId, args.threadId, { status: "superseded" });
+    }
 
-      // One-shot "Recall next turn" always runs synchronously for this turn.
-      if (oneShotRecall) {
-        return { action: "wait", reason: "Recalling Hindsight memory (this turn)…" };
-      }
+    // If an older in-flight handle for this slot had an inline waiter, release it cleanly.
+    const oldHandle = inFlightHandles.get(args.slotKey);
+    if (oldHandle && oldHandle.generation !== job.generation && oldHandle.inlineJoinResolver) {
+      const resolve = oldHandle.inlineJoinResolver;
+      oldHandle.inlineJoinResolver = null;
+      resolve(null);
+    }
 
-      // Pure non-blocking async (`joinTimeoutMs === 0`) with no cached result yet:
-      // fire background warm immediately and let this turn proceed with 0 ms delay!
-      if (
-        config.mode === "prewarmed" &&
-        config.joinTimeoutMs === 0 &&
-        !hasFreshPrewarm(ctx.thread.id, banksKey)
-      ) {
-        const prev = lastVisiblePromptByThread.get(ctx.thread.id) ?? null;
-        const query = enrichRecallQuery(visibleText, prev);
-        rememberLastPrompt(ctx.thread.id, visibleText);
-        const existingInFlight = inFlightPrewarms.get(ctx.thread.id);
-        if (existingInFlight && existingInFlight.banksKey === banksKey) {
-          // Promote a queued-message warm now that this message is dispatching as the active turn.
-          existingInFlight.allowMidTurnSteer = true;
+    if (enqueued) {
+      kickWorker();
+    }
+    return { job, enqueued };
+  }
+
+  function runJob(job: StoredRecallJob): void {
+    const handle: InFlightHandle = {
+      slotKey: job.slotKey,
+      generation: job.generation,
+      logId: job.logId,
+      startedAtMs: Date.now(),
+      inlineJoinResolver: null,
+    };
+    inFlightHandles.set(job.slotKey, handle);
+
+    void (async () => {
+      try {
+        const targets = resolveActiveRecallTargets(job.banksKey.split(","));
+        if (targets.length === 0) {
+          if (handle.inlineJoinResolver) {
+            const resolve = handle.inlineJoinResolver;
+            handle.inlineJoinResolver = null;
+            store.completeRecallJob(job.slotKey, job.generation, { status: "consumed" });
+            resolve(null);
+            return;
+          }
+          store.completeRecallJob(job.slotKey, job.generation, {
+            status: "failed",
+            error: "No active Hindsight recall banks available",
+          });
+          markLogStatus(job.logId, job.threadId, {
+            status: "empty",
+            latencyMs: Math.max(0, Date.now() - handle.startedAtMs),
+          });
+          return;
+        }
+
+        const config = store.getAutoRecallConfig();
+        const servers = registry.listServerSummaries();
+        const recentMemoryIds = store.getRecentInjectedMemoryIds(
+          job.threadId,
+          config.dedupeWindowTurns,
+        );
+        const httpTimeoutMs = Math.max(config.timeoutMs, 35_000);
+
+        const result = await runRecallPipeline({
+          query: job.query,
+          targets,
+          servers,
+          config,
+          threadId: job.threadId,
+          excludeThreadIds: job.excludeThreadIds,
+          effectiveMode: "prewarmed",
+          recentMemoryIds,
+          httpTimeoutMs,
+        });
+
+        // Re-check DB state: was this job cancelled or superseded while running?
+        const liveJob = store.getRecallJob(job.slotKey);
+        if (
+          disposed ||
+          !liveJob ||
+          liveJob.generation !== job.generation ||
+          (liveJob.status !== "running" && liveJob.status !== "pending")
+        ) {
+          if (handle.inlineJoinResolver) {
+            const resolve = handle.inlineJoinResolver;
+            handle.inlineJoinResolver = null;
+            resolve(null);
+          }
+          if (!disposed) {
+            markLogStatus(job.logId, job.threadId, { status: "superseded" });
+          }
+          return;
+        }
+
+        // Exclusive handoff to an active turn waiting within `joinTimeoutMs`!
+        if (handle.inlineJoinResolver) {
+          const resolve = handle.inlineJoinResolver;
+          handle.inlineJoinResolver = null;
+          store.completeRecallJob(job.slotKey, job.generation, { status: "consumed" });
+          resolve(result);
+          return;
+        }
+
+        // Background completion (either a waiting queued message, an idle warm, or a turn
+        // that overflowed `joinTimeoutMs`).
+        let steeredMidTurn = false;
+        let injectedAt: string | null = null;
+        const liveConfig = store.getAutoRecallConfig();
+
+        if (
+          result.formattedText &&
+          liveJob.allowMidTurnSteer &&
+          liveConfig.injectMidTurnSteer
+        ) {
+          try {
+            const liveThread = await bb.sdk.threads.get({ threadId: job.threadId });
+            const recheck = store.getRecallJob(job.slotKey);
+            if (
+              !disposed &&
+              recheck &&
+              recheck.generation === job.generation &&
+              recheck.status === "running" &&
+              recheck.allowMidTurnSteer &&
+              !handle.inlineJoinResolver &&
+              liveThread.status === "active"
+            ) {
+              const steerRes = await bb.sdk.threads.send({
+                threadId: job.threadId,
+                mode: "steer",
+                originPluginId: bb.pluginId,
+                input: [
+                  {
+                    type: "text",
+                    text: formatMidTurnSteerBlock(result.formattedText),
+                    mentions: [],
+                    visibility: "agent-only",
+                  },
+                ],
+              });
+              if (steerRes.delivery === "sent") {
+                steeredMidTurn = true;
+                injectedAt = new Date().toISOString();
+                bb.log.debug(
+                  `Injected background Hindsight memory mid-turn via steer for ${job.threadId} (${result.injectedCount} items, ${result.latencyMs}ms)`,
+                );
+              }
+            }
+          } catch (steerErr) {
+            bb.log.debug(
+              `Mid-turn steer unavailable for ${job.threadId}; keeping warmed memory in SQLite (${steerErr instanceof Error ? steerErr.message : String(steerErr)})`,
+            );
+          }
+        }
+
+        if (disposed) return;
+
+        // Re-check after optional async steer call in case job was cancelled mid-steer.
+        const postJob = store.getRecallJob(job.slotKey);
+        if (
+          !postJob ||
+          postJob.generation !== job.generation ||
+          (postJob.status !== "running" && postJob.status !== "pending")
+        ) {
+          if (!steeredMidTurn) {
+            markLogStatus(job.logId, job.threadId, { status: "superseded" });
+          }
+          return;
+        }
+
+        const nextStatus: RecallLogEntry["status"] = steeredMidTurn
+          ? "steered"
+          : result.formattedText
+            ? "prewarmed"
+            : result.status === "error"
+              ? "error"
+              : "empty";
+
+        if (steeredMidTurn) {
+          store.completeRecallJob(job.slotKey, job.generation, { status: "consumed" });
+        } else if (result.formattedText) {
+          const targetSlot = postJob.storeInThreadSlot
+            ? threadSlotKey(job.threadId)
+            : job.slotKey;
+          const { supersededTargetLogId } = store.completeRecallJob(
+            job.slotKey,
+            job.generation,
+            {
+              status: "ready",
+              resultJson: JSON.stringify(result),
+              ttlMs: PREWARM_TTL_MS,
+              targetSlotKey: targetSlot,
+              logId: job.logId,
+            },
+          );
+          if (supersededTargetLogId !== null) {
+            markLogStatus(supersededTargetLogId, job.threadId, { status: "superseded" });
+          }
         } else {
-          startBackgroundRecall({
-            threadId: ctx.thread.id,
-            excludeThreadIds: resolveExcludeThreadIds(ctx.thread),
-            query,
-            targets,
-            servers: registry.listServerSummaries(),
-            config,
-            logWhenReady: true,
-            allowMidTurnSteer: true,
+          store.completeRecallJob(job.slotKey, job.generation, {
+            status: "failed",
+            error: result.error,
           });
         }
-        return { action: "proceed" };
-      }
 
-      const reason =
-        config.mode === "reflect"
-          ? "Reflecting on Hindsight memory…"
-          : config.mode === "prewarmed" && hasFreshPrewarm(ctx.thread.id, banksKey)
-            ? "Attaching pre-warmed Hindsight memory…"
-            : "Recalling Hindsight memory…";
-      return { action: "wait", reason };
-    } catch (err) {
-      bb.log.warn(
-        `Hindsight message.dispatch check failed open: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      return { action: "proceed" };
-    }
-  });
-
-  // 2. Queued-message worker:
-  //    - When a message is queued behind a busy thread/schedule (`waitingOn.kind !== "plugin"`),
-  //      pre-warm Hindsight in the background for that queued prompt WITHOUT injecting or steering
-  //      the currently running turn. When the queued message eventually dispatches, it attaches in ~1 ms
-  //      if ready, or joins/falls back identically to a normal turn if still warming.
-  //    - When a message is held by our `message.dispatch` hook (`waitingOn.pluginId === bb.pluginId`),
-  //      attach pre-warmed / bounded-join / sync memory, log, and recheck.
-  bb.events.on("message.queued", async ({ entry }) => {
-    const heldByUs =
-      entry.waitingOn?.kind === "plugin" && entry.waitingOn.pluginId === bb.pluginId;
-
-    if (!heldByUs) {
-      // Pre-warm ahead of time while the queued message waits for the active turn to finish.
-      if (
-        entry.groupWithNext ||
-        entry.initiator === "system" ||
-        hasInjectedMemoryBlock(entry.content) ||
-        completedQueuedIds.has(entry.id)
-      ) {
-        return;
-      }
-      const visibleText = extractVisibleUserText(entry.content);
-      if (visibleText.length < MIN_RECALL_TEXT_CHARS) return;
-
-      const config = store.getAutoRecallConfig();
-      if (config.mode !== "prewarmed") return;
-
-      try {
-        const thread = await bb.sdk.threads.get({ threadId: entry.threadId });
-        const { resolved, oneShotRecall, targets } = await resolveEligibilityForThread({
-          threadId: entry.threadId,
-          projectId: thread.projectId ?? null,
-          providerId: thread.providerId ?? null,
-        });
-        if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
-          return;
+        if (job.logId !== null) {
+          markLogStatus(job.logId, job.threadId, {
+            query: result.query || job.query,
+            banks: result.banks,
+            injectedCount: result.injectedCount,
+            dedupedCount: result.dedupedCount,
+            droppedLowScoreCount: result.droppedLowScoreCount,
+            latencyMs: result.latencyMs,
+            warmLatencyMs: result.latencyMs,
+            status: nextStatus,
+            error: result.error,
+            items: result.items,
+            formattedText: result.formattedText,
+            injectedAt,
+          });
         }
-        const banksKey = targets.map((t) => t.bankRef).join(",");
-        const existingInFlight = inFlightPrewarms.get(entry.threadId);
-        if (
-          existingInFlight &&
-          existingInFlight.forQueuedMessageId === entry.id &&
-          existingInFlight.banksKey === banksKey
-        ) {
-          return;
-        }
-        const existingCached = prewarmCache.get(entry.threadId);
-        if (
-          existingCached &&
-          existingCached.forQueuedMessageId === entry.id &&
-          existingCached.banksKey === banksKey &&
-          Date.now() - existingCached.createdAtMs <= PREWARM_TTL_MS
-        ) {
-          return;
-        }
-        const previousPrompt = lastVisiblePromptByThread.get(entry.threadId) ?? null;
-        const query = enrichRecallQuery(visibleText, previousPrompt);
-        startBackgroundRecall({
-          threadId: entry.threadId,
-          excludeThreadIds: resolveExcludeThreadIds(thread),
-          query,
-          targets,
-          servers: registry.listServerSummaries(),
-          config,
-          logWhenReady: true,
-          // NEVER steer the currently running turn with a queued follow-up's memories!
-          allowMidTurnSteer: false,
-          forQueuedMessageId: entry.id,
-        });
-      } catch (err) {
+
         bb.log.debug(
-          `Queued-message Hindsight pre-warm skipped for ${entry.threadId}: ${err instanceof Error ? err.message : String(err)}`,
+          `Durable Hindsight recall job finished for ${job.threadId} [${job.slotKey}]: ${nextStatus} (${result.injectedCount} items, ${result.latencyMs}ms)`,
         );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (handle.inlineJoinResolver) {
+          const resolve = handle.inlineJoinResolver;
+          handle.inlineJoinResolver = null;
+          store.completeRecallJob(job.slotKey, job.generation, {
+            status: "failed",
+            error: msg,
+          });
+          markLogStatus(job.logId, job.threadId, {
+            status: "error",
+            error: msg,
+            latencyMs: Math.max(0, Date.now() - handle.startedAtMs),
+          });
+          resolve(null);
+          return;
+        }
+        store.completeRecallJob(job.slotKey, job.generation, {
+          status: "failed",
+          error: msg,
+        });
+        markLogStatus(job.logId, job.threadId, {
+          status: "error",
+          error: msg,
+          latencyMs: Math.max(0, Date.now() - handle.startedAtMs),
+        });
+        bb.log.debug(`Durable Hindsight recall job failed for ${job.threadId} [${job.slotKey}]: ${msg}`);
+      } finally {
+        const current = inFlightHandles.get(job.slotKey);
+        if (current && current.generation === job.generation) {
+          inFlightHandles.delete(job.slotKey);
+        }
+        if (!disposed) {
+          kickWorker();
+        }
       }
+    })();
+  }
+
+  function kickWorker(): void {
+    if (disposed) return;
+    while (inFlightHandles.size < MAX_CONCURRENT_RECALL_JOBS) {
+      const next = store.claimNextPendingRecallJob();
+      if (!next) break;
+      runJob(next);
+    }
+  }
+
+  function joinInFlightJob(
+    slotKey: string,
+    generation: number,
+    waitMs: number,
+  ): Promise<RecallPipelineOutput | null | typeof JOIN_TIMEOUT_SENTINEL> {
+    if (waitMs <= 0) {
+      return Promise.resolve(JOIN_TIMEOUT_SENTINEL);
+    }
+    const handle = inFlightHandles.get(slotKey);
+    if (!handle || handle.generation !== generation) {
+      return Promise.resolve(null);
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (handle.inlineJoinResolver === onResult) {
+          handle.inlineJoinResolver = null;
+        }
+        resolve(JOIN_TIMEOUT_SENTINEL);
+      }, waitMs);
+
+      const onResult = (result: RecallPipelineOutput | null) => {
+        clearTimeout(timer);
+        resolve(result);
+      };
+      handle.inlineJoinResolver = onResult;
+    });
+  }
+
+  async function enqueueWaitingQueuedMessage(entry: QueuedMessageEntry): Promise<void> {
+    if (
+      entry.groupWithNext ||
+      entry.initiator === "system" ||
+      hasInjectedMemoryBlock(entry.content) ||
+      completedQueuedIds.has(entry.id) ||
+      store.isQueuedMessageReleased(entry.id)
+    ) {
       return;
     }
+    const visibleText = extractVisibleUserText(entry.content);
+    if (visibleText.length < MIN_RECALL_TEXT_CHARS) return;
 
-    if (completedQueuedIds.has(entry.id)) {
+    const config = store.getAutoRecallConfig();
+    if (config.mode !== "prewarmed") return;
+
+    try {
+      const thread = await bb.sdk.threads.get({ threadId: entry.threadId });
+      const { resolved, oneShotRecall, targets } = await resolveEligibilityForThread({
+        threadId: entry.threadId,
+        projectId: thread.projectId ?? null,
+        providerId: thread.providerId ?? null,
+      });
+      if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
+        return;
+      }
+      const bankRefs = targets.map((t) => t.bankRef);
+      const banksKey = bankRefs.join(",");
+      const previousPrompt = lastVisiblePromptByThread.get(entry.threadId) ?? null;
+      const query = enrichRecallQuery(visibleText, previousPrompt);
+      enqueueDurableRecallJob({
+        slotKey: queuedSlotKey(entry.id),
+        threadId: entry.threadId,
+        queuedMessageId: entry.id,
+        excludeThreadIds: resolveExcludeThreadIds(thread),
+        query,
+        visibleText,
+        banksKey,
+        bankRefs,
+        // NEVER steer the currently running turn with a queued follow-up's memories!
+        allowMidTurnSteer: false,
+        storeInThreadSlot: false,
+      });
+    } catch (err) {
+      bb.log.debug(
+        `Queued-message Hindsight pre-warm skipped for ${entry.threadId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async function handleHeldQueuedMessage(entry: QueuedMessageEntry): Promise<void> {
+    if (completedQueuedIds.has(entry.id) || store.isQueuedMessageReleased(entry.id)) {
       bb.experimental_hooks.recheck("message.dispatch");
       return;
     }
@@ -768,69 +747,125 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       const query = enrichRecallQuery(visibleText, previousPrompt);
       rememberLastPrompt(entry.threadId, visibleText);
 
-      const banksKey = targets.map((t) => t.bankRef).join(",");
+      const bankRefs = targets.map((t) => t.bankRef);
+      const banksKey = bankRefs.join(",");
+      const msgSlot = queuedSlotKey(entry.id);
+      const thrSlot = threadSlotKey(entry.threadId);
       let result: RecallPipelineOutput | null = null;
       let attachLatencyMs: number | null = null;
       let warmLatencyMs: number | null = null;
       let existingLogId: number | null = null;
 
       if (!consumedOneShot && config.mode === "prewarmed") {
-        // Case A: Already pre-warmed in background — attach immediately (~1 ms) and update its log row in place!
-        const cached = consumeFreshPrewarm(entry.threadId, banksKey);
-        if (cached) {
-          result = cached.result;
+        // Case A: Atomic SQLite claim — check this exact queued message's durable cache first,
+        // then the thread's idle cache. Survives reloads and makes stealing impossible!
+        const claimed =
+          store.claimReadyRecallJob(msgSlot, banksKey) ??
+          store.claimReadyRecallJob(thrSlot, banksKey);
+        const claimedResult = claimed ? parseStoredResult(claimed.resultJson) : null;
+        if (claimed && claimedResult) {
+          result = claimedResult;
           attachLatencyMs = 1;
-          warmLatencyMs = cached.result.latencyMs;
-          existingLogId = cached.logId;
+          warmLatencyMs = claimedResult.latencyMs;
+          existingLogId = claimed.logId;
         } else {
-          // Case B: Join existing in-flight background recall OR launch a detached
-          // one now (never aborted by joinTimeoutMs so slow banks still finish!).
-          let inFlight = inFlightPrewarms.get(entry.threadId);
-          if (inFlight && inFlight.banksKey === banksKey) {
-            // This queued message is now dispatching as the active turn: allow mid-turn
-            // steer (if enabled in Settings) if the warm finishes after the join cap.
-            inFlight.allowMidTurnSteer = true;
-            inFlight.forQueuedMessageId = entry.id;
+          // Case B: Join this exact queued message's active job (preferred), or the thread's
+          // idle job, or enqueue a fresh durable job for this active turn.
+          const msgJob = store.getRecallJob(msgSlot);
+          const thrJob = store.getRecallJob(thrSlot);
+          const nowIso = new Date().toISOString();
+
+          let activeJob: StoredRecallJob | null = null;
+          if (
+            msgJob &&
+            (msgJob.status === "pending" || msgJob.status === "running") &&
+            msgJob.banksKey === banksKey &&
+            msgJob.expiresAt > nowIso
+          ) {
+            activeJob = store.promoteRecallJobForActiveTurn(msgSlot) ?? msgJob;
+            kickWorker();
+          } else if (
+            thrJob &&
+            (thrJob.status === "pending" || thrJob.status === "running") &&
+            thrJob.banksKey === banksKey &&
+            thrJob.expiresAt > nowIso
+          ) {
+            activeJob = store.promoteRecallJobForActiveTurn(thrSlot) ?? thrJob;
+            kickWorker();
           } else {
-            inFlight = startBackgroundRecall({
+            activeJob = enqueueDurableRecallJob({
+              slotKey: thrSlot,
               threadId: entry.threadId,
+              queuedMessageId: entry.id,
               excludeThreadIds,
               query,
-              targets,
-              servers,
-              config,
-              logWhenReady: true,
+              visibleText,
+              banksKey,
+              bankRefs,
               allowMidTurnSteer: true,
-              forQueuedMessageId: entry.id,
-            });
+              storeInThreadSlot: true,
+              forceRequeue: true,
+            }).job;
           }
 
-          const joinStartedAt = Date.now();
-          const raced = await raceWithJoinCap(inFlight.promise, config.joinTimeoutMs);
-          const waitedMs = Math.max(0, Date.now() - joinStartedAt);
-
-          if (raced === JOIN_TIMEOUT_SENTINEL) {
-            // Still running in background — update the existing warming row in place (no duplicate card!).
-            markLogStatus(inFlight.logId, entry.threadId, {
-              queuedMessageId: entry.id,
-              latencyMs: waitedMs,
-              status: "warming",
-            });
-            bb.log.debug(
-              `Hindsight async warm continuing in background for ${entry.threadId} (released turn after ${waitedMs}ms)`,
-            );
-            return;
-          }
-
-          if (raced) {
-            inFlight.consumedInline = true;
-            prewarmCache.delete(entry.threadId);
-            result = raced;
-            attachLatencyMs = waitedMs;
-            warmLatencyMs = raced.latencyMs;
-            existingLogId = inFlight.logId;
+          // Re-check in case the worker already completed synchronously or right before joining.
+          const postKickReady =
+            store.claimReadyRecallJob(activeJob.slotKey, banksKey) ??
+            (activeJob.slotKey !== thrSlot
+              ? store.claimReadyRecallJob(thrSlot, banksKey)
+              : null);
+          const postKickResult = postKickReady
+            ? parseStoredResult(postKickReady.resultJson)
+            : null;
+          if (postKickReady && postKickResult) {
+            result = postKickResult;
+            attachLatencyMs = 1;
+            warmLatencyMs = postKickResult.latencyMs;
+            existingLogId = postKickReady.logId;
           } else {
-            return;
+            const joinStartedAt = Date.now();
+            const raced = await joinInFlightJob(
+              activeJob.slotKey,
+              activeJob.generation,
+              config.joinTimeoutMs,
+            );
+            const waitedMs = Math.max(0, Date.now() - joinStartedAt);
+
+            if (raced === JOIN_TIMEOUT_SENTINEL) {
+              // Still running in the durable worker — mark `qmsg:<id>` released so even
+              // a reload right now won't re-hold this message, and keep warming cleanly!
+              store.markRecallJobReleased(msgSlot);
+              markLogStatus(activeJob.logId, entry.threadId, {
+                queuedMessageId: entry.id,
+                latencyMs: waitedMs,
+                status: "warming",
+              });
+              bb.log.debug(
+                `Hindsight durable recall continuing in background for ${entry.threadId} (released turn after ${waitedMs}ms)`,
+              );
+              return;
+            }
+
+            if (raced) {
+              result = raced;
+              attachLatencyMs = waitedMs;
+              warmLatencyMs = raced.latencyMs;
+              existingLogId = activeJob.logId;
+            } else {
+              // Check one final time in case the job just landed in SQLite as `ready`.
+              const lateClaim =
+                store.claimReadyRecallJob(activeJob.slotKey, banksKey) ??
+                store.claimReadyRecallJob(thrSlot, banksKey);
+              const lateResult = lateClaim ? parseStoredResult(lateClaim.resultJson) : null;
+              if (lateClaim && lateResult) {
+                result = lateResult;
+                attachLatencyMs = waitedMs;
+                warmLatencyMs = lateResult.latencyMs;
+                existingLogId = lateClaim.logId;
+              } else {
+                return;
+              }
+            }
           }
         }
       } else {
@@ -950,12 +985,192 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       }
     } finally {
       markQueuedCompleted(entry.id);
+      store.markRecallJobReleased(queuedSlotKey(entry.id));
       inFlightQueuedIds.delete(entry.id);
       bb.experimental_hooks.recheck("message.dispatch");
     }
+  }
+
+  async function runStartupRecovery(): Promise<void> {
+    if (startupRecovered || disposed) return;
+    startupRecovered = true;
+
+    try {
+      const { requeuedCount, expiredLogEntries } = store.recoverRecallJobsOnStartup();
+      for (const exp of expiredLogEntries) {
+        markLogStatus(exp.logId, exp.threadId, { status: "expired" });
+      }
+      if (requeuedCount > 0) {
+        bb.log.debug(`Recovered ${requeuedCount} interrupted Hindsight recall job(s) from SQLite`);
+      }
+
+      // Reconcile against BB's live workspace-wide message queue (`bb.sdk.threads.queue.list`).
+      if (typeof bb.sdk.threads.queue?.list === "function") {
+        const liveQueued = await bb.sdk.threads.queue.list();
+        const liveIds = new Set(liveQueued.map((entry) => entry.id));
+
+        // Expire any persisted `qmsg:*` jobs whose queued message already sent/cancelled while down.
+        for (const activeJob of store.listActiveQueuedRecallJobs()) {
+          if (activeJob.queuedMessageId && !liveIds.has(activeJob.queuedMessageId)) {
+            const cancelled = store.cancelRecallJob(activeJob.slotKey);
+            if (cancelled.cancelled && cancelled.logId !== null) {
+              markLogStatus(cancelled.logId, activeJob.threadId, { status: "expired" });
+            }
+          }
+        }
+
+        // Resume any live queued rows held by us OR waiting behind a busy turn.
+        for (const entry of liveQueued) {
+          if (disposed) break;
+          const heldByUs =
+            entry.waitingOn?.kind === "plugin" && entry.waitingOn.pluginId === bb.pluginId;
+          if (heldByUs) {
+            void handleHeldQueuedMessage(entry);
+          } else {
+            void enqueueWaitingQueuedMessage(entry);
+          }
+        }
+      }
+    } catch (err) {
+      bb.log.debug(
+        `Hindsight recall startup recovery skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    kickWorker();
+  }
+
+  // 1. Admission hook: hold eligible start-turn user messages only when the thread is
+  //    actually ready to dispatch (NOT while `thread.status === "active"` and BB is merely
+  //    parking a queued follow-up on `thread-busy`).
+  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
+    if (ctx.initiator === "system") return { action: "proceed" };
+    if (ctx.attempt !== "start-turn") return { action: "proceed" };
+    if (ctx.thread.status === "active") {
+      return { action: "proceed" };
+    }
+
+    if (hasInjectedMemoryBlock(ctx.input.blocks)) {
+      return { action: "proceed" };
+    }
+    if (
+      ctx.queuedMessages.length > 0 &&
+      ctx.queuedMessages.every(
+        (qm) => completedQueuedIds.has(qm.id) || store.isQueuedMessageReleased(qm.id),
+      )
+    ) {
+      return { action: "proceed" };
+    }
+
+    const visibleText = extractVisibleUserText(ctx.input.blocks);
+    if (visibleText.length < MIN_RECALL_TEXT_CHARS) {
+      return { action: "proceed" };
+    }
+
+    try {
+      const providerId =
+        ctx.requestedExecution.providerId ?? ctx.thread.providerId ?? null;
+      const { resolved, oneShotRecall, targets } = await resolveEligibilityForThread({
+        threadId: ctx.thread.id,
+        projectId: ctx.thread.projectId ?? null,
+        providerId,
+      });
+
+      if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
+        return { action: "proceed" };
+      }
+
+      const config = store.getAutoRecallConfig();
+      const bankRefs = targets.map((t) => t.bankRef);
+      const banksKey = bankRefs.join(",");
+      const qmsgIds = ctx.queuedMessages.map((qm) => qm.id);
+      const hasReadyPrewarm =
+        qmsgIds.some((id) => store.hasReadyRecallJob(queuedSlotKey(id), banksKey)) ||
+        store.hasReadyRecallJob(threadSlotKey(ctx.thread.id), banksKey);
+
+      // One-shot "Recall next turn" always runs synchronously for this turn.
+      if (oneShotRecall) {
+        return { action: "wait", reason: "Recalling Hindsight memory (this turn)…" };
+      }
+
+      // Pure non-blocking async (`joinTimeoutMs === 0`) with no cached result yet:
+      // enqueue durable job immediately and let this turn proceed with 0 ms delay!
+      if (
+        config.mode === "prewarmed" &&
+        config.joinTimeoutMs === 0 &&
+        !hasReadyPrewarm
+      ) {
+        const prev = lastVisiblePromptByThread.get(ctx.thread.id) ?? null;
+        const query = enrichRecallQuery(visibleText, prev);
+        rememberLastPrompt(ctx.thread.id, visibleText);
+
+        const existingQueued = qmsgIds
+          .map((id) => store.getRecallJob(queuedSlotKey(id)))
+          .find(
+            (j) =>
+              j &&
+              j.banksKey === banksKey &&
+              (j.status === "pending" || j.status === "running"),
+          );
+        const existingThread = store.getRecallJob(threadSlotKey(ctx.thread.id));
+        if (existingQueued) {
+          store.promoteRecallJobForActiveTurn(existingQueued.slotKey);
+          kickWorker();
+        } else if (
+          existingThread &&
+          existingThread.banksKey === banksKey &&
+          (existingThread.status === "pending" || existingThread.status === "running")
+        ) {
+          store.promoteRecallJobForActiveTurn(existingThread.slotKey);
+          kickWorker();
+        } else {
+          enqueueDurableRecallJob({
+            slotKey: threadSlotKey(ctx.thread.id),
+            threadId: ctx.thread.id,
+            queuedMessageId: qmsgIds[0] ?? null,
+            excludeThreadIds: resolveExcludeThreadIds(ctx.thread),
+            query,
+            visibleText,
+            banksKey,
+            bankRefs,
+            allowMidTurnSteer: true,
+            storeInThreadSlot: true,
+            forceRequeue: true,
+          });
+        }
+        return { action: "proceed" };
+      }
+
+      const reason =
+        config.mode === "reflect"
+          ? "Reflecting on Hindsight memory…"
+          : config.mode === "prewarmed" && hasReadyPrewarm
+            ? "Attaching pre-warmed Hindsight memory…"
+            : "Recalling Hindsight memory…";
+      return { action: "wait", reason };
+    } catch (err) {
+      bb.log.warn(
+        `Hindsight message.dispatch check failed open: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return { action: "proceed" };
+    }
   });
 
-  // 3. Background pre-warmer: on `thread.idle`, warm next turn's memory off the critical path.
+  // 2. Queued-message lifecycle listener:
+  //    - `!heldByUs`: pre-warm waiting follow-ups in isolated SQLite `qmsg:<id>` slots.
+  //    - `heldByUs`: attach ready memory / join running job / run sync recall, then recheck.
+  bb.events.on("message.queued", async ({ entry }) => {
+    const heldByUs =
+      entry.waitingOn?.kind === "plugin" && entry.waitingOn.pluginId === bb.pluginId;
+    if (!heldByUs) {
+      await enqueueWaitingQueuedMessage(entry);
+      return;
+    }
+    await handleHeldQueuedMessage(entry);
+  });
+
+  // 3. Background pre-warmer: on `thread.idle`, warm next turn's memory off the critical path
+  //    unless a queued follow-up already has its own exact-prompt job pending/ready.
   bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     const config = store.getAutoRecallConfig();
     if (config.mode !== "prewarmed") return;
@@ -975,22 +1190,35 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       });
       if (!resolved.enabled || !resolved.autoRecall || targets.length === 0) return;
 
-      const banksKey = targets.map((t) => t.bankRef).join(",");
-      // Skip if an identical warm is already in flight OR a fresh unconsumed prewarm already exists!
-      const existing = inFlightPrewarms.get(thread.id);
-      if (existing && existing.banksKey === banksKey) return;
-      if (hasFreshPrewarm(thread.id, banksKey)) return;
+      const bankRefs = targets.map((t) => t.bankRef);
+      const banksKey = bankRefs.join(",");
+      const thrSlot = threadSlotKey(thread.id);
+      const existing = store.getRecallJob(thrSlot);
+      const nowIso = new Date().toISOString();
+      if (
+        existing &&
+        existing.banksKey === banksKey &&
+        existing.expiresAt > nowIso &&
+        (existing.status === "pending" ||
+          existing.status === "running" ||
+          existing.status === "ready")
+      ) {
+        return;
+      }
+      if (store.hasActiveQueuedRecallJobForThread(thread.id)) return;
 
       const query = enrichRecallQuery(seedText);
-      startBackgroundRecall({
+      enqueueDurableRecallJob({
+        slotKey: thrSlot,
         threadId: thread.id,
+        queuedMessageId: null,
         excludeThreadIds: resolveExcludeThreadIds(thread),
         query,
-        targets,
-        servers: registry.listServerSummaries(),
-        config,
-        logWhenReady: true,
+        visibleText: seedText,
+        banksKey,
+        bankRefs,
         allowMidTurnSteer: false,
+        storeInThreadSlot: true,
       });
     } catch (err) {
       bb.log.debug(
@@ -999,28 +1227,74 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     }
   });
 
-  // 4. Clean up any pre-warmed memory tied to a queued message the user cancelled before dispatch.
+  // 4. Clean up queued-message recall jobs on cancel, send-now bypass, or thread archive/delete.
   bb.events.on("message.cancelled", ({ entry }) => {
-    const inFlight = inFlightPrewarms.get(entry.threadId);
-    if (inFlight && inFlight.forQueuedMessageId === entry.id) {
-      prewarmGeneration.set(entry.threadId, (prewarmGeneration.get(entry.threadId) ?? 0) + 1);
-      inFlightPrewarms.delete(entry.threadId);
-      markLogStatus(inFlight.logId, entry.threadId, { status: "superseded" });
+    const cancelled = store.cancelRecallJob(queuedSlotKey(entry.id));
+    if (cancelled.cancelled && cancelled.logId !== null) {
+      markLogStatus(cancelled.logId, entry.threadId, { status: "superseded" });
     }
-    const cached = prewarmCache.get(entry.threadId);
-    if (cached && cached.forQueuedMessageId === entry.id) {
-      prewarmCache.delete(entry.threadId);
-      markLogStatus(cached.logId, entry.threadId, { status: "superseded" });
+  });
+
+  bb.events.on("message.dispatched", ({ entry }) => {
+    const slot = queuedSlotKey(entry.id);
+    const existing = store.getRecallJob(slot);
+    // If a queued message dispatched without claiming its `qmsg:<id>` job (e.g. user clicked
+    // Send-now overriding hooks), mark any unused `ready` warm superseded; let an actively
+    // promoted `running` job finish into `thread:<threadId>`.
+    if (existing && existing.status === "ready") {
+      const cancelled = store.cancelRecallJob(slot);
+      if (cancelled.cancelled && cancelled.logId !== null) {
+        markLogStatus(cancelled.logId, entry.threadId, { status: "superseded" });
+      }
     }
+  });
+
+  const handleThreadClosed = ({ thread }: { thread: { id: string } }) => {
+    const cancelled = store.cancelThreadRecallJobs(thread.id);
+    for (const c of cancelled) {
+      if (c.logId !== null) {
+        markLogStatus(c.logId, c.threadId, { status: "superseded" });
+      }
+    }
+  };
+  bb.events.on("thread.archived", handleThreadClosed);
+  bb.events.on("thread.deleted", handleThreadClosed);
+
+  // 5. Managed durable background worker (`recall-queue-worker`):
+  //    Recovers interrupted SQLite jobs + reconciles BB's live queue on startup/reload,
+  //    and periodically expires stale entries / drains any pending jobs.
+  bb.background.service("recall-queue-worker", {
+    async start(signal) {
+      await runStartupRecovery();
+      while (!signal.aborted && !disposed) {
+        await sleepWithAbort(WORKER_SWEEP_INTERVAL_MS, signal);
+        if (signal.aborted || disposed) break;
+        try {
+          const { expiredLogEntries } = store.recoverRecallJobsOnStartup();
+          for (const exp of expiredLogEntries) {
+            markLogStatus(exp.logId, exp.threadId, { status: "expired" });
+          }
+          kickWorker();
+        } catch {
+          // Best-effort sweep.
+        }
+      }
+    },
   });
 
   bb.onDispose(() => {
     disposed = true;
+    // Release any active inline joiners cleanly without deleting persisted `ready` SQLite rows!
+    for (const handle of inFlightHandles.values()) {
+      if (handle.inlineJoinResolver) {
+        const resolve = handle.inlineJoinResolver;
+        handle.inlineJoinResolver = null;
+        resolve(null);
+      }
+    }
     completedQueuedIds.clear();
     inFlightQueuedIds.clear();
     lastVisiblePromptByThread.clear();
-    prewarmCache.clear();
-    inFlightPrewarms.clear();
-    prewarmGeneration.clear();
+    inFlightHandles.clear();
   });
 }

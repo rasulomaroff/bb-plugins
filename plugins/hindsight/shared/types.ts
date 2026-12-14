@@ -417,7 +417,7 @@ export const autoRecallConfigSchema = z.object({
   maxTokens: z.number().int().min(256).max(16384),
   /** Hard character cap on the formatted `<hindsight-memory>` block injected into a turn. */
   maxInjectedChars: z.number().int().min(500).max(24000),
-  /** Optional minimum reranker/final relevance score (0–1); null disables score filtering. */
+  /** Optional minimum final ranking score (0–1); null disables score filtering. */
   minScore: z.number().min(0).max(1).nullable(),
   /** Number of previous turns in the same thread to deduplicate already-injected memories against (0 disables). */
   dedupeWindowTurns: z.number().int().min(0).max(20),

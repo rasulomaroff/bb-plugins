@@ -1652,9 +1652,11 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     expect(prewarmedLogs.entries[0]!.status).toBe("prewarmed");
     expect(prewarmedLogs.entries[0]!.injectedAt).toBeNull();
 
-    // 3. Queued follow-up behind a busy turn (`waitingOn.kind !== "plugin"`) with injectMidTurnSteer=true:
-    //    pre-warms in the background WITHOUT steering the currently active turn, then attaches
-    //    immediately on dispatch (ZERO extra HTTP call)!
+    // 3. Queued follow-ups behind a busy turn:
+    //    - `message.dispatch` while `thread.status === "active"` MUST return `proceed` without
+    //      holding or marking completed (so BB parks on `thread-busy` and drains again when idle).
+    //    - Two queued follow-ups (q_busy_1, q_busy_2) warm in isolated per-message slots WITHOUT
+    //      steering the running turn or stealing each other's memories!
     await harness.behavior.callRpc("setAutoRecallConfig", {
       mode: "prewarmed",
       budget: "low",
@@ -1672,6 +1674,21 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     const updatesBeforeQueued = queuedUpdates.length;
 
     threadStatus = "active";
+    const dispatchHook = harness.inspection.registrations.hooks["message.dispatch"]!;
+    const activeDispatchDecision = await dispatchHook({
+      initiator: "user",
+      attempt: "start-turn",
+      thread: { id: "thr_busy_q", projectId: "proj-1", providerId: "codex", status: "active" } as never,
+      input: {
+        text: "Queued follow-up one while turn 1 runs",
+        blocks: [{ type: "text", text: "Queued follow-up one while turn 1 runs", mentions: [] }],
+      },
+      queuedMessages: [{ id: "q_busy_1" }] as never,
+      requestedExecution: {} as never,
+    } as never);
+    expect(activeDispatchDecision).toEqual({ action: "proceed" });
+
+    // BB parks q_busy_1 on thread-busy -> emits message.queued -> starts isolated qmsg:q_busy_1 warm.
     await harness.behavior.emitThreadEvent("message.queued", {
       entry: {
         id: "q_busy_1",
@@ -1679,8 +1696,8 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
         initiator: "user",
         groupWithNext: false,
         updatedAt: 7000,
-        waitingOn: { kind: "busy" },
-        content: [{ type: "text", text: "Queued follow-up while turn 1 runs", mentions: [] }],
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Queued follow-up one while turn 1 runs", mentions: [] }],
       } as never,
     });
     expect(releaseRecall).not.toBeNull();
@@ -1688,27 +1705,75 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     releaseRecall = null;
     await new Promise((r) => setTimeout(r, 60));
 
-    // MUST NOT have steered the running Turn 1 — stays cached (`prewarmed`) for q_busy_1!
+    // User queues a SECOND follow-up q_busy_2 while turn 1 is STILL active -> MUST NOT steal q_busy_1!
+    const activeDispatch2 = await dispatchHook({
+      initiator: "user",
+      attempt: "start-turn",
+      thread: { id: "thr_busy_q", projectId: "proj-1", providerId: "codex", status: "active" } as never,
+      input: {
+        text: "Queued follow-up two while turn 1 runs",
+        blocks: [{ type: "text", text: "Queued follow-up two while turn 1 runs", mentions: [] }],
+      },
+      queuedMessages: [{ id: "q_busy_2" }] as never,
+      requestedExecution: {} as never,
+    } as never);
+    expect(activeDispatch2).toEqual({ action: "proceed" });
+
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_busy_2",
+        threadId: "thr_busy_q",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 7100,
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Queued follow-up two while turn 1 runs", mentions: [] }],
+      } as never,
+    });
+    expect(releaseRecall).not.toBeNull();
+    releaseRecall!();
+    releaseRecall = null;
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Neither queued warm may steer the running Turn 1 — BOTH remain cached (`prewarmed`)!
     expect(steeredPayloads).toHaveLength(1);
     const busyWarmLogs = (await harness.behavior.callRpc("getThreadRecallLog", {
       threadId: "thr_busy_q",
       limit: 10,
-    })) as { entries: Array<{ id: number; status: string }> };
-    expect(busyWarmLogs.entries).toHaveLength(1);
-    expect(busyWarmLogs.entries[0]!.status).toBe("prewarmed");
+    })) as { entries: Array<{ id: number; status: string; queuedMessageId: string | null }> };
+    expect(busyWarmLogs.entries).toHaveLength(2);
+    expect(busyWarmLogs.entries.every((e) => e.status === "prewarmed")).toBe(true);
 
-    // Now Turn 1 finishes and q_busy_1 dispatches -> attaches immediately with ZERO second HTTP recall!
-    await emitQueued("q_busy_1", "thr_busy_q", "Queued follow-up while turn 1 runs");
-    expect(fakeCalls.filter((c) => c.op === "recall").length).toBe(recallCountBeforeQueued + 1);
-    expect(queuedUpdates).toHaveLength(updatesBeforeQueued + 1);
-    expect(queuedUpdates[queuedUpdates.length - 1]!.queuedMessageId).toBe("q_busy_1");
+    // Turn 1 finishes -> thread is now idle -> q_busy_1 dispatches and attaches its OWN warm in 1ms!
+    threadStatus = "idle";
+    const idleDispatch1 = await dispatchHook({
+      initiator: "user",
+      attempt: "start-turn",
+      thread: { id: "thr_busy_q", projectId: "proj-1", providerId: "codex", status: "idle" } as never,
+      input: {
+        text: "Queued follow-up one while turn 1 runs",
+        blocks: [{ type: "text", text: "Queued follow-up one while turn 1 runs", mentions: [] }],
+      },
+      queuedMessages: [{ id: "q_busy_1" }] as never,
+      requestedExecution: {} as never,
+    } as never);
+    expect(idleDispatch1).toEqual({
+      action: "wait",
+      reason: "Attaching pre-warmed Hindsight memory…",
+    });
+    await emitQueued("q_busy_1", "thr_busy_q", "Queued follow-up one while turn 1 runs");
+    // Now q_busy_2 dispatches -> attaches its OWN warm in 1ms with ZERO extra HTTP recalls!
+    await emitQueued("q_busy_2", "thr_busy_q", "Queued follow-up two while turn 1 runs");
+    expect(fakeCalls.filter((c) => c.op === "recall").length).toBe(recallCountBeforeQueued + 2);
+    expect(queuedUpdates).toHaveLength(updatesBeforeQueued + 2);
+    expect(queuedUpdates[queuedUpdates.length - 2]!.queuedMessageId).toBe("q_busy_1");
+    expect(queuedUpdates[queuedUpdates.length - 1]!.queuedMessageId).toBe("q_busy_2");
     const busyInjectedLogs = (await harness.behavior.callRpc("getThreadRecallLog", {
       threadId: "thr_busy_q",
       limit: 10,
-    })) as { entries: Array<{ id: number; status: string }> };
-    expect(busyInjectedLogs.entries).toHaveLength(1);
-    expect(busyInjectedLogs.entries[0]!.id).toBe(busyWarmLogs.entries[0]!.id);
-    expect(busyInjectedLogs.entries[0]!.status).toBe("injected");
+    })) as { entries: Array<{ id: number; status: string; queuedMessageId: string | null }> };
+    expect(busyInjectedLogs.entries).toHaveLength(2);
+    expect(busyInjectedLogs.entries.every((e) => e.status === "injected")).toBe(true);
 
     // 4. Cancelling a queued message (`message.cancelled`) supersedes its pre-warmed memory cleanly.
     await harness.behavior.emitThreadEvent("message.queued", {
@@ -1739,5 +1804,239 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     expect(cancelLogs.entries[0]!.status).toBe("superseded");
 
     await harness.lifecycle.dispose();
+  });
+
+  it("persists queued-message prewarms across plugin reload, recovers live BB queue on startup, and detects queued edits", async () => {
+    const fakeCalls: FakeCallRecord[] = [];
+    const queuedUpdates: Array<{ queuedMessageId: string; input: unknown[] }> = [];
+    let liveQueueEntries: Array<Record<string, unknown>> = [];
+    let threadStatus: "active" | "idle" = "active";
+
+    const plugin = createHindsightPlugin({
+      createClient: ({ apiUrl, apiKey }) => {
+        const base = makeFakeClient(
+          apiUrl,
+          apiKey,
+          [
+            {
+              bankId: "personal",
+              name: "Personal",
+              displayAlias: null,
+              mission: null,
+              factCount: 5,
+              updatedAt: null,
+              lastWriteAt: null,
+            },
+          ],
+          fakeCalls,
+        );
+        return {
+          ...base,
+          async recall(bankId, opts) {
+            fakeCalls.push({ op: "recall", apiUrl, apiKey, bankId, arg: opts });
+            return [
+              {
+                id: `mem_${fakeCalls.length}`,
+                text: `Memory for query: ${opts.query}`,
+                type: "observation",
+                context: null,
+                score: 0.88,
+                mentionedAt: "2026-12-13T00:00:00Z",
+                occurredStart: null,
+                occurredEnd: null,
+                tags: [],
+              },
+            ];
+          },
+        };
+      },
+    });
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "hindsight",
+      agentSkillIds: ["hindsight"],
+      experimental_declaredIconNames: ["recall", "reflect"],
+      settings: {
+        autoRecall: true,
+        autoRetain: false,
+        recallBudget: "low",
+        reflectBudget: "mid",
+        timeoutMs: 10000,
+      },
+      sdk: {
+        threads: {
+          get: async ({ threadId }) =>
+            ({
+              id: threadId,
+              projectId: "proj_1",
+              providerId: "pi",
+              status: threadStatus,
+            }) as never,
+          getPluginMetadata: async () => ({}),
+          queue: {
+            list: async () => liveQueueEntries as never,
+          },
+          queuedMessages: {
+            update: async (args) => {
+              queuedUpdates.push({
+                queuedMessageId: args.queuedMessageId,
+                input: [...(args.input ?? [])],
+              });
+              return {} as never;
+            },
+          },
+        },
+      },
+    });
+    await plugin(bb);
+
+    await harness.behavior.callRpc("addServer", {
+      name: "Cloud",
+      apiUrl: "https://cloud.hindsight.test",
+      apiKey: "cloud-key",
+      timeoutMs: 10000,
+      isDefault: true,
+    });
+    await harness.behavior.callRpc("setDefaultBanks", {
+      recallBanks: ["cloud/personal"],
+    });
+    await harness.behavior.callRpc("setAutoRecallConfig", {
+      mode: "prewarmed",
+      budget: "low",
+      recallTypes: ["observation"],
+      maxTokens: 2048,
+      maxInjectedChars: 6000,
+      minScore: null,
+      dedupeWindowTurns: 5,
+      excludeCurrentThread: true,
+      joinTimeoutMs: 500,
+      injectMidTurnSteer: false,
+      timeoutMs: 10000,
+    });
+
+    // 1. Queue `q_reload_1` behind a busy turn -> finishes warming into SQLite `recall_jobs`.
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_reload_1",
+        threadId: "thr_reload_1",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 9000,
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Queued message that must survive plugin reload", mentions: [] }],
+      } as never,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const recallsAfterInitialWarm = fakeCalls.filter((c) => c.op === "recall").length;
+    expect(recallsAfterInitialWarm).toBe(1);
+
+    // 2. Edit detection (`content_hash`): re-queuing `q_edit_1` with updated text supersedes old warm!
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_edit_1",
+        threadId: "thr_edit_1",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 9100,
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Original queued draft about postgres", mentions: [] }],
+      } as never,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_edit_1",
+        threadId: "thr_edit_1",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 9200,
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Edited queued draft about redis", mentions: [] }],
+      } as never,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const editLogs = (await harness.behavior.callRpc("getThreadRecallLog", {
+      threadId: "thr_edit_1",
+      limit: 10,
+    })) as { entries: Array<{ status: string; query: string }> };
+    expect(editLogs.entries).toHaveLength(2);
+    expect(editLogs.entries.some((e) => e.status === "superseded")).toBe(true);
+    expect(editLogs.entries.some((e) => e.status === "prewarmed" && e.query.includes("redis"))).toBe(
+      true,
+    );
+
+    // 3. Reload the plugin against the SAME persisted SQLite DB (all RAM Maps wiped)!
+    const recallsBeforeReload = fakeCalls.filter((c) => c.op === "recall").length;
+    const reloaded = await harness.lifecycle.reload((nextBb) => plugin(nextBb));
+
+    // Thread becomes idle -> q_reload_1 dispatches and attaches its SQLite-persisted warm with ZERO new HTTP recall!
+    threadStatus = "idle";
+    const dispatchHook = reloaded.harness.inspection.registrations.hooks["message.dispatch"]!;
+    const decision = await dispatchHook({
+      initiator: "user",
+      attempt: "start-turn",
+      thread: { id: "thr_reload_1", projectId: "proj_1", providerId: "pi", status: "idle" } as never,
+      input: {
+        text: "Queued message that must survive plugin reload",
+        blocks: [{ type: "text", text: "Queued message that must survive plugin reload", mentions: [] }],
+      },
+      queuedMessages: [{ id: "q_reload_1" }] as never,
+      requestedExecution: {} as never,
+    } as never);
+    expect(decision).toEqual({
+      action: "wait",
+      reason: "Attaching pre-warmed Hindsight memory…",
+    });
+
+    await reloaded.harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_reload_1",
+        threadId: "thr_reload_1",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 9000,
+        waitingOn: { kind: "plugin", pluginId: "hindsight", reason: "Attaching pre-warmed Hindsight memory…" },
+        content: [{ type: "text", text: "Queued message that must survive plugin reload", mentions: [] }],
+      } as never,
+    });
+    expect(fakeCalls.filter((c) => c.op === "recall").length).toBe(recallsBeforeReload);
+    expect(queuedUpdates.some((u) => u.queuedMessageId === "q_reload_1")).toBe(true);
+
+    // 4. Startup queue reconciliation via `bb.sdk.threads.queue.list()` in `recall-queue-worker`:
+    //    recovers BOTH a stranded held row (`plugin: hindsight`) AND a waiting `thread-busy` row!
+    liveQueueEntries = [
+      {
+        id: "q_boot_waiting",
+        threadId: "thr_boot_1",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 9500,
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Waiting follow-up recovered on boot", mentions: [] }],
+      },
+      {
+        id: "q_boot_held",
+        threadId: "thr_boot_2",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 9600,
+        waitingOn: { kind: "plugin", pluginId: "hindsight", reason: "Recalling Hindsight memory…" },
+        content: [{ type: "text", text: "Held message recovered on boot", mentions: [] }],
+      },
+    ];
+    const svc = reloaded.harness.runService("recall-queue-worker");
+    await new Promise((r) => setTimeout(r, 80));
+    svc.controller.abort();
+    await svc.done;
+
+    const bootWaitingLogs = (await reloaded.harness.behavior.callRpc("getThreadRecallLog", {
+      threadId: "thr_boot_1",
+      limit: 10,
+    })) as { entries: Array<{ status: string }> };
+    expect(bootWaitingLogs.entries).toHaveLength(1);
+    expect(bootWaitingLogs.entries[0]!.status).toBe("prewarmed");
+    expect(queuedUpdates.some((u) => u.queuedMessageId === "q_boot_held")).toBe(true);
+
+    await reloaded.harness.lifecycle.dispose();
   });
 });

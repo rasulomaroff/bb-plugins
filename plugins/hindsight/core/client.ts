@@ -84,7 +84,7 @@ export interface HindsightRecallItem {
   sourceFactOrigins?: HindsightSourceFactOrigin[];
   /** True when Hindsight truncated or omitted one or more `source_fact_ids` from `source_facts`. */
   sourceFactsIncomplete?: boolean;
-  /** Relevance score (reranker score when available, otherwise final score), or null if absent. */
+  /** Relevance score (final ranking score when available, otherwise reranker score), or null if absent. */
   score?: number | null;
   /** String metadata pairs returned by Hindsight (e.g. `source`, `machine`, `agent`). */
   metadata?: Record<string, string>;
@@ -419,8 +419,8 @@ const wireRecallItemSchema = z
       documentId: raw.document_id ?? raw.documentId,
       tags: raw.tags,
       score:
-        raw.scores?.reranker ??
         raw.scores?.final ??
+        raw.scores?.reranker ??
         (typeof raw.score === "number" ? raw.score : null),
       metadata: raw.metadata,
     } satisfies HindsightRecallItem,
@@ -846,7 +846,10 @@ export function createHindsightClient(options: HindsightClientOptions): Hindsigh
         body.include = { source_facts: { max_tokens: -1 } };
       }
       if (typeof opts.minScore === "number" && opts.minScore > 0) {
-        body.min_scores = { reranker: opts.minScore };
+        // Use `min_scores.final` rather than `min_scores.reranker`: Hindsight rejects
+        // `min_scores.reranker` with HTTP 400 whenever the server uses a rank-position
+        // reranker (e.g. `decision_model` or `TypeSafe`), whereas `final` works on all rerankers.
+        body.min_scores = { final: opts.minScore };
       }
 
       const payload = await requestJson(

@@ -153,6 +153,30 @@ const MIGRATIONS: readonly string[] = [
   ALTER TABLE thread_retain_cursor ADD COLUMN lineage_locked INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE retain_outbox ADD COLUMN update_mode TEXT NOT NULL DEFAULT 'append';
   CREATE INDEX IF NOT EXISTS idx_retain_outbox_fifo ON retain_outbox (thread_id, bank_ref, status, id ASC);`,
+  // Migration 6: SQLite-backed durable Auto-Recall pre-warm job queue & reload-safe cache.
+  `CREATE TABLE IF NOT EXISTS recall_jobs (
+    slot_key TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    queued_message_id TEXT,
+    banks_key TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    query TEXT NOT NULL,
+    exclude_thread_ids_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1,
+    allow_mid_turn_steer INTEGER NOT NULL DEFAULT 0,
+    store_in_thread_slot INTEGER NOT NULL DEFAULT 0,
+    released_at TEXT,
+    log_id INTEGER,
+    result_json TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_recall_jobs_status ON recall_jobs (status, created_at ASC);
+  CREATE INDEX IF NOT EXISTS idx_recall_jobs_thread ON recall_jobs (thread_id, status);`,
 ];
 
 const KV_DEFAULT_RECALL_BANKS = "default_recall_banks";
@@ -265,6 +289,53 @@ export interface ThreadRetainCursor {
   updatedAt: string;
 }
 
+export type RecallJobStatus =
+  | "pending"
+  | "running"
+  | "ready"
+  | "consumed"
+  | "cancelled"
+  | "expired"
+  | "failed";
+
+export interface StoredRecallJob {
+  slotKey: string;
+  threadId: string;
+  queuedMessageId: string | null;
+  banksKey: string;
+  contentHash: string;
+  query: string;
+  excludeThreadIds: string[];
+  status: RecallJobStatus;
+  generation: number;
+  allowMidTurnSteer: boolean;
+  storeInThreadSlot: boolean;
+  releasedAt: string | null;
+  logId: number | null;
+  resultJson: string | null;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+}
+
+export interface UpsertRecallJobInput {
+  slotKey: string;
+  threadId: string;
+  queuedMessageId: string | null;
+  banksKey: string;
+  contentHash: string;
+  query: string;
+  excludeThreadIds: readonly string[];
+  allowMidTurnSteer: boolean;
+  storeInThreadSlot: boolean;
+  logId: number | null;
+  ttlMs: number;
+  /** Force creating a fresh pending job even if an identical active job exists. */
+  forceRequeue?: boolean;
+}
+
 export interface HindsightStore {
   listServers(): StoredServer[];
   getServer(serverId: string): StoredServer | null;
@@ -297,11 +368,52 @@ export interface HindsightStore {
   appendRecallLog(input: AppendRecallLogInput): RecallLogEntry;
   updateRecallLog(id: number, patch: UpdateRecallLogPatch): RecallLogEntry | null;
   expireStaleRecallLogs(nowMs?: number): number;
+  expireOrphanedWarmingLogs(nowMs?: number): number;
   listThreadRecallLog(threadId: string, limit?: number): RecallLogEntry[];
   listRecentRecallLogs(limit?: number): RecallLogEntry[];
   getGlobalRecallSummary(): GlobalRecallSummary;
   getRecentInjectedMemoryIds(threadId: string, windowTurns: number): Set<string>;
   clearThreadRecallLog(threadId: string): number;
+
+  // Durable SQLite-backed Auto-Recall job queue & pre-warm cache (Migration 6)
+  upsertRecallJob(input: UpsertRecallJobInput): {
+    job: StoredRecallJob;
+    enqueued: boolean;
+    supersededLogId: number | null;
+  };
+  getRecallJob(slotKey: string): StoredRecallJob | null;
+  setRecallJobLogId(slotKey: string, generation: number, logId: number): void;
+  hasReadyRecallJob(slotKey: string, banksKey: string, nowMs?: number): boolean;
+  claimReadyRecallJob(
+    slotKey: string,
+    banksKey: string,
+    nowMs?: number,
+  ): StoredRecallJob | null;
+  claimNextPendingRecallJob(nowMs?: number): StoredRecallJob | null;
+  promoteRecallJobForActiveTurn(slotKey: string): StoredRecallJob | null;
+  markRecallJobReleased(slotKey: string): void;
+  isQueuedMessageReleased(queuedMessageId: string): boolean;
+  completeRecallJob(
+    slotKey: string,
+    generation: number,
+    opts: {
+      status: "ready" | "consumed" | "failed";
+      resultJson?: string | null;
+      error?: string | null;
+      ttlMs?: number;
+      /** Optional different slot (e.g. `thread:<threadId>`) to write the `ready` cache into. */
+      targetSlotKey?: string | null;
+      logId?: number | null;
+    },
+  ): { applied: boolean; supersededTargetLogId: number | null };
+  cancelRecallJob(slotKey: string): { cancelled: boolean; logId: number | null; threadId: string | null };
+  cancelThreadRecallJobs(threadId: string): Array<{ logId: number | null; threadId: string }>;
+  hasActiveQueuedRecallJobForThread(threadId: string, nowMs?: number): boolean;
+  listActiveQueuedRecallJobs(): StoredRecallJob[];
+  recoverRecallJobsOnStartup(nowMs?: number): {
+    requeuedCount: number;
+    expiredLogEntries: Array<{ logId: number; threadId: string }>;
+  };
 
   hasOneShotRecall(threadId: string): boolean;
   setOneShotRecall(threadId: string, enabled: boolean): boolean;
@@ -471,6 +583,65 @@ interface ThreadRetainCursorRow {
   source_thread_id: string | null;
   lineage_locked: number;
   updated_at: string;
+}
+
+interface RecallJobRow {
+  slot_key: string;
+  thread_id: string;
+  queued_message_id: string | null;
+  banks_key: string;
+  content_hash: string;
+  query: string;
+  exclude_thread_ids_json: string;
+  status: string;
+  generation: number;
+  allow_mid_turn_steer: number;
+  store_in_thread_slot: number;
+  released_at: string | null;
+  log_id: number | null;
+  result_json: string | null;
+  attempts: number;
+  last_error: string | null;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+}
+
+const VALID_RECALL_JOB_STATUSES = new Set<RecallJobStatus>([
+  "pending",
+  "running",
+  "ready",
+  "consumed",
+  "cancelled",
+  "expired",
+  "failed",
+]);
+
+function mapRecallJobRow(row: RecallJobRow): StoredRecallJob {
+  const status: RecallJobStatus = VALID_RECALL_JOB_STATUSES.has(row.status as RecallJobStatus)
+    ? (row.status as RecallJobStatus)
+    : "failed";
+  return {
+    slotKey: row.slot_key,
+    threadId: row.thread_id,
+    queuedMessageId: row.queued_message_id,
+    banksKey: row.banks_key,
+    contentHash: row.content_hash,
+    query: row.query,
+    excludeThreadIds: parseJsonStringArray(row.exclude_thread_ids_json),
+    status,
+    generation: row.generation,
+    allowMidTurnSteer: row.allow_mid_turn_steer === 1,
+    storeInThreadSlot: row.store_in_thread_slot === 1,
+    releasedAt: row.released_at,
+    logId: row.log_id,
+    resultJson: row.result_json,
+    attempts: row.attempts,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    expiresAt: row.expires_at,
+  };
 }
 
 function parseJsonStringArray(raw: string): string[] {
@@ -738,6 +909,116 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
        AVG(latency_ms) AS avg_latency_ms,
        SUM(CASE WHEN status IN ('injected', 'steered') THEN injected_count ELSE 0 END) AS total_memories_injected
      FROM recall_log`,
+  );
+
+  // Migration 6: durable SQLite-backed Auto-Recall job queue & pre-warm cache
+  const selectRecallJobStmt = db.prepare<[string], RecallJobRow>(
+    `SELECT * FROM recall_jobs WHERE slot_key = ?`,
+  );
+  const upsertRecallJobStmt = db.prepare(
+    `INSERT INTO recall_jobs (
+       slot_key, thread_id, queued_message_id, banks_key, content_hash, query,
+       exclude_thread_ids_json, status, generation, allow_mid_turn_steer,
+       store_in_thread_slot, released_at, log_id, result_json, attempts, last_error,
+       created_at, updated_at, expires_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(slot_key) DO UPDATE SET
+       thread_id = excluded.thread_id,
+       queued_message_id = excluded.queued_message_id,
+       banks_key = excluded.banks_key,
+       content_hash = excluded.content_hash,
+       query = excluded.query,
+       exclude_thread_ids_json = excluded.exclude_thread_ids_json,
+       status = excluded.status,
+       generation = excluded.generation,
+       allow_mid_turn_steer = excluded.allow_mid_turn_steer,
+       store_in_thread_slot = excluded.store_in_thread_slot,
+       released_at = excluded.released_at,
+       log_id = excluded.log_id,
+       result_json = excluded.result_json,
+       attempts = excluded.attempts,
+       last_error = excluded.last_error,
+       created_at = excluded.created_at,
+       updated_at = excluded.updated_at,
+       expires_at = excluded.expires_at`,
+  );
+  const setRecallJobLogIdStmt = db.prepare(
+    `UPDATE recall_jobs SET log_id = ?, updated_at = ? WHERE slot_key = ? AND generation = ?`,
+  );
+  const claimReadyRecallJobStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = 'consumed', updated_at = ?
+     WHERE slot_key = ? AND status = 'ready' AND banks_key = ? AND expires_at > ?`,
+  );
+  const selectNextPendingRecallJobStmt = db.prepare<[string], RecallJobRow>(
+    `SELECT * FROM recall_jobs
+     WHERE status = 'pending' AND expires_at > ?
+     ORDER BY created_at ASC, slot_key ASC
+     LIMIT 1`,
+  );
+  const markRecallJobRunningStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = 'running', attempts = attempts + 1, updated_at = ?
+     WHERE slot_key = ? AND status = 'pending' AND generation = ?`,
+  );
+  const promoteRecallJobStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET allow_mid_turn_steer = 1, store_in_thread_slot = 1, updated_at = ?
+     WHERE slot_key = ? AND status IN ('pending', 'running')`,
+  );
+  const markRecallJobReleasedStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET released_at = COALESCE(released_at, ?), updated_at = ?
+     WHERE slot_key = ?`,
+  );
+  const completeRecallJobSameSlotStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = ?, result_json = ?, last_error = ?, log_id = COALESCE(?, log_id), updated_at = ?, expires_at = ?
+     WHERE slot_key = ? AND generation = ? AND status IN ('pending', 'running')`,
+  );
+  const cancelRecallJobStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = 'cancelled', generation = generation + 1, result_json = NULL, updated_at = ?
+     WHERE slot_key = ? AND status IN ('pending', 'running', 'ready')`,
+  );
+  const selectActiveThreadRecallJobsStmt = db.prepare<[string], RecallJobRow>(
+    `SELECT * FROM recall_jobs
+     WHERE thread_id = ? AND status IN ('pending', 'running', 'ready')`,
+  );
+  const cancelThreadRecallJobsStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = 'cancelled', generation = generation + 1, result_json = NULL, updated_at = ?
+     WHERE thread_id = ? AND status IN ('pending', 'running', 'ready')`,
+  );
+  const selectHasActiveQueuedJobStmt = db.prepare<[string, string], { cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM recall_jobs
+     WHERE thread_id = ?
+       AND queued_message_id IS NOT NULL
+       AND status IN ('pending', 'running', 'ready')
+       AND expires_at > ?`,
+  );
+  const selectActiveQueuedRecallJobsStmt = db.prepare<[], RecallJobRow>(
+    `SELECT * FROM recall_jobs
+     WHERE queued_message_id IS NOT NULL
+       AND status IN ('pending', 'running', 'ready')`,
+  );
+  const selectExpiredRecallJobsStmt = db.prepare<[string], RecallJobRow>(
+    `SELECT * FROM recall_jobs
+     WHERE status IN ('pending', 'running', 'ready') AND expires_at <= ?`,
+  );
+  const expireRecallJobsStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = 'expired', result_json = NULL, updated_at = ?
+     WHERE status IN ('pending', 'running', 'ready') AND expires_at <= ?`,
+  );
+  const requeueInterruptedRecallJobsStmt = db.prepare(
+    `UPDATE recall_jobs
+     SET status = 'pending', updated_at = ?
+     WHERE status = 'running' AND expires_at > ?`,
+  );
+  const pruneOldTerminalRecallJobsStmt = db.prepare(
+    `DELETE FROM recall_jobs
+     WHERE status IN ('consumed', 'cancelled', 'expired', 'failed') AND updated_at <= ?`,
   );
 
   // Phase 4: durable retain outbox + per-thread event watermark cursor + frozen lineage
@@ -1377,6 +1658,12 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       return Number(r1.changes ?? 0) + Number(r2.changes ?? 0);
     },
 
+    expireOrphanedWarmingLogs(nowMs = Date.now()): number {
+      const nowIso = new Date(nowMs).toISOString();
+      const r = expireStaleWarmingStmt.run(nowIso, nowIso);
+      return Number(r.changes ?? 0);
+    },
+
     listThreadRecallLog(threadId: string, limit = 30): RecallLogEntry[] {
       this.expireStaleRecallLogs();
       const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
@@ -1431,8 +1718,294 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
     },
 
     clearThreadRecallLog(threadId: string): number {
-      const result = clearThreadRecallLogStmt.run(threadId);
-      return Number(result.changes ?? 0);
+      const info = clearThreadRecallLogStmt.run(threadId);
+      return Number(info.changes ?? 0);
+    },
+
+    upsertRecallJob(input: UpsertRecallJobInput): {
+      job: StoredRecallJob;
+      enqueued: boolean;
+      supersededLogId: number | null;
+    } {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresIso = new Date(nowMs + Math.max(1_000, input.ttlMs)).toISOString();
+      const existing = selectRecallJobStmt.get(input.slotKey);
+
+      if (
+        existing &&
+        !input.forceRequeue &&
+        (existing.status === "pending" ||
+          existing.status === "running" ||
+          existing.status === "ready") &&
+        existing.expires_at > nowIso &&
+        existing.banks_key === input.banksKey &&
+        existing.content_hash === input.contentHash
+      ) {
+        return {
+          job: mapRecallJobRow(existing),
+          enqueued: false,
+          supersededLogId: null,
+        };
+      }
+
+      const supersededLogId =
+        existing &&
+        (existing.status === "pending" ||
+          existing.status === "running" ||
+          existing.status === "ready") &&
+        existing.log_id !== null &&
+        existing.log_id !== input.logId
+          ? existing.log_id
+          : null;
+
+      const nextGen = (existing?.generation ?? 0) + 1;
+      upsertRecallJobStmt.run(
+        input.slotKey,
+        input.threadId,
+        input.queuedMessageId,
+        input.banksKey,
+        input.contentHash,
+        input.query,
+        JSON.stringify([...input.excludeThreadIds]),
+        "pending",
+        nextGen,
+        input.allowMidTurnSteer ? 1 : 0,
+        input.storeInThreadSlot ? 1 : 0,
+        null,
+        input.logId,
+        null,
+        0,
+        null,
+        nowIso,
+        nowIso,
+        expiresIso,
+      );
+      const saved = selectRecallJobStmt.get(input.slotKey);
+      return {
+        job: mapRecallJobRow(saved!),
+        enqueued: true,
+        supersededLogId,
+      };
+    },
+
+    getRecallJob(slotKey: string): StoredRecallJob | null {
+      const row = selectRecallJobStmt.get(slotKey);
+      return row ? mapRecallJobRow(row) : null;
+    },
+
+    setRecallJobLogId(slotKey: string, generation: number, logId: number): void {
+      setRecallJobLogIdStmt.run(logId, new Date().toISOString(), slotKey, generation);
+    },
+
+    hasReadyRecallJob(slotKey: string, banksKey: string, nowMs = Date.now()): boolean {
+      const row = selectRecallJobStmt.get(slotKey);
+      if (!row || row.status !== "ready") return false;
+      const nowIso = new Date(nowMs).toISOString();
+      if (row.expires_at <= nowIso) {
+        expireRecallJobsStmt.run(nowIso, nowIso);
+        return false;
+      }
+      return row.banks_key === banksKey && Boolean(row.result_json);
+    },
+
+    claimReadyRecallJob(
+      slotKey: string,
+      banksKey: string,
+      nowMs = Date.now(),
+    ): StoredRecallJob | null {
+      const nowIso = new Date(nowMs).toISOString();
+      const row = selectRecallJobStmt.get(slotKey);
+      if (!row || row.status !== "ready") return null;
+      if (row.expires_at <= nowIso) {
+        expireRecallJobsStmt.run(nowIso, nowIso);
+        return null;
+      }
+      if (row.banks_key !== banksKey || !row.result_json) {
+        return null;
+      }
+      const info = claimReadyRecallJobStmt.run(nowIso, slotKey, banksKey, nowIso);
+      if (Number(info.changes ?? 0) !== 1) return null;
+      return mapRecallJobRow({ ...row, status: "consumed", updated_at: nowIso });
+    },
+
+    claimNextPendingRecallJob(nowMs = Date.now()): StoredRecallJob | null {
+      const nowIso = new Date(nowMs).toISOString();
+      const candidate = selectNextPendingRecallJobStmt.get(nowIso);
+      if (!candidate) return null;
+      const info = markRecallJobRunningStmt.run(nowIso, candidate.slot_key, candidate.generation);
+      if (Number(info.changes ?? 0) !== 1) return null;
+      const updated = selectRecallJobStmt.get(candidate.slot_key);
+      return updated ? mapRecallJobRow(updated) : null;
+    },
+
+    promoteRecallJobForActiveTurn(slotKey: string): StoredRecallJob | null {
+      const nowIso = new Date().toISOString();
+      const info = promoteRecallJobStmt.run(nowIso, slotKey);
+      if (Number(info.changes ?? 0) === 0) return null;
+      const updated = selectRecallJobStmt.get(slotKey);
+      return updated ? mapRecallJobRow(updated) : null;
+    },
+
+    markRecallJobReleased(slotKey: string): void {
+      const nowIso = new Date().toISOString();
+      markRecallJobReleasedStmt.run(nowIso, nowIso, slotKey);
+    },
+
+    isQueuedMessageReleased(queuedMessageId: string): boolean {
+      const row = selectRecallJobStmt.get(`qmsg:${queuedMessageId}`);
+      if (!row) return false;
+      return row.released_at !== null || row.status === "consumed";
+    },
+
+    completeRecallJob(
+      slotKey: string,
+      generation: number,
+      opts: {
+        status: "ready" | "consumed" | "failed";
+        resultJson?: string | null;
+        error?: string | null;
+        ttlMs?: number;
+        targetSlotKey?: string | null;
+        logId?: number | null;
+      },
+    ): { applied: boolean; supersededTargetLogId: number | null } {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresIso = new Date(nowMs + Math.max(1_000, opts.ttlMs ?? STALE_PREWARM_TTL_MS)).toISOString();
+      const current = selectRecallJobStmt.get(slotKey);
+      if (
+        !current ||
+        current.generation !== generation ||
+        (current.status !== "pending" && current.status !== "running")
+      ) {
+        return { applied: false, supersededTargetLogId: null };
+      }
+
+      const targetSlot =
+        opts.status === "ready" && opts.targetSlotKey && opts.targetSlotKey !== slotKey
+          ? opts.targetSlotKey
+          : null;
+
+      if (targetSlot) {
+        // Move the ready cache into `thread:<threadId>` while marking the original `qmsg:<id>` slot consumed.
+        const existingTarget = selectRecallJobStmt.get(targetSlot);
+        const supersededTargetLogId =
+          existingTarget &&
+          (existingTarget.status === "pending" ||
+            existingTarget.status === "running" ||
+            existingTarget.status === "ready") &&
+          existingTarget.log_id !== null &&
+          existingTarget.log_id !== (opts.logId ?? current.log_id)
+            ? existingTarget.log_id
+            : null;
+        const targetGen = (existingTarget?.generation ?? 0) + 1;
+        completeRecallJobSameSlotStmt.run(
+          "consumed",
+          null,
+          null,
+          opts.logId ?? current.log_id,
+          nowIso,
+          expiresIso,
+          slotKey,
+          generation,
+        );
+        upsertRecallJobStmt.run(
+          targetSlot,
+          current.thread_id,
+          null,
+          current.banks_key,
+          current.content_hash,
+          current.query,
+          current.exclude_thread_ids_json,
+          "ready",
+          targetGen,
+          0,
+          1,
+          null,
+          opts.logId ?? current.log_id,
+          opts.resultJson ?? null,
+          current.attempts,
+          null,
+          nowIso,
+          nowIso,
+          expiresIso,
+        );
+        return { applied: true, supersededTargetLogId };
+      }
+
+      const info = completeRecallJobSameSlotStmt.run(
+        opts.status,
+        opts.resultJson ?? null,
+        opts.error ?? null,
+        opts.logId ?? null,
+        nowIso,
+        expiresIso,
+        slotKey,
+        generation,
+      );
+      return {
+        applied: Number(info.changes ?? 0) === 1,
+        supersededTargetLogId: null,
+      };
+    },
+
+    cancelRecallJob(slotKey: string): {
+      cancelled: boolean;
+      logId: number | null;
+      threadId: string | null;
+    } {
+      const existing = selectRecallJobStmt.get(slotKey);
+      if (
+        !existing ||
+        (existing.status !== "pending" &&
+          existing.status !== "running" &&
+          existing.status !== "ready")
+      ) {
+        return { cancelled: false, logId: null, threadId: null };
+      }
+      const info = cancelRecallJobStmt.run(new Date().toISOString(), slotKey);
+      return {
+        cancelled: Number(info.changes ?? 0) === 1,
+        logId: existing.log_id,
+        threadId: existing.thread_id,
+      };
+    },
+
+    cancelThreadRecallJobs(threadId: string): Array<{ logId: number | null; threadId: string }> {
+      const active = selectActiveThreadRecallJobsStmt.all(threadId);
+      if (active.length === 0) return [];
+      cancelThreadRecallJobsStmt.run(new Date().toISOString(), threadId);
+      return active.map((r) => ({ logId: r.log_id, threadId: r.thread_id }));
+    },
+
+    hasActiveQueuedRecallJobForThread(threadId: string, nowMs = Date.now()): boolean {
+      const row = selectHasActiveQueuedJobStmt.get(threadId, new Date(nowMs).toISOString());
+      return Number(row?.cnt ?? 0) > 0;
+    },
+
+    listActiveQueuedRecallJobs(): StoredRecallJob[] {
+      return selectActiveQueuedRecallJobsStmt.all().map(mapRecallJobRow);
+    },
+
+    recoverRecallJobsOnStartup(nowMs = Date.now()): {
+      requeuedCount: number;
+      expiredLogEntries: Array<{ logId: number; threadId: string }>;
+    } {
+      const nowIso = new Date(nowMs).toISOString();
+      const expired = selectExpiredRecallJobsStmt.all(nowIso);
+      if (expired.length > 0) {
+        expireRecallJobsStmt.run(nowIso, nowIso);
+      }
+      const requeued = requeueInterruptedRecallJobsStmt.run(nowIso, nowIso);
+      const pruneBefore = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
+      pruneOldTerminalRecallJobsStmt.run(pruneBefore);
+      return {
+        requeuedCount: Number(requeued.changes ?? 0),
+        expiredLogEntries: expired
+          .filter((r) => r.log_id !== null)
+          .map((r) => ({ logId: r.log_id!, threadId: r.thread_id })),
+      };
     },
 
     hasOneShotRecall(threadId: string): boolean {

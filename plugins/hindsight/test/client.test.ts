@@ -274,13 +274,43 @@ describe("core/client", () => {
     const items = await client.recall("personal", {
       query: "provenance",
       includeSourceFacts: true,
+      minScore: 0.4,
     });
     expect(sentBody.include).toEqual({ source_facts: { max_tokens: -1 } });
+    // Uses `min_scores.final` (supported on all rerankers including `decision_model`) rather than `reranker`.
+    expect(sentBody.min_scores).toEqual({ final: 0.4 });
     expect(items[0]?.sourceFactOrigins).toEqual([
       { documentId: "thr_1", tags: ["thread:thr_1"] },
       { documentId: "thr_2", tags: ["thread:thr_2"] },
     ]);
     expect(items[0]?.sourceFactsIncomplete).toBe(false);
+  });
+
+  it("prefers scores.final over scores.reranker when parsing recall results", async () => {
+    const client = createHindsightClient({
+      apiUrl: "http://127.0.0.1:8888",
+      timeoutMs: 5000,
+      fetchImpl: async () =>
+        jsonResponse({
+          results: [
+            {
+              id: "r1",
+              text: "Decision model result",
+              type: "observation",
+              scores: { final: 0.42, reranker: 1.0 },
+            },
+            {
+              id: "r2",
+              text: "Reranker-only fallback",
+              type: "observation",
+              scores: { reranker: 0.77 },
+            },
+          ],
+        }),
+    });
+    const items = await client.recall("personal", { query: "scores" });
+    expect(items[0]?.score).toBe(0.42);
+    expect(items[1]?.score).toBe(0.77);
   });
 
   it("auto-detects single-bank-scoped URLs and inspects a single bank via /stats & /profile", async () => {
