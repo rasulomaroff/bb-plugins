@@ -1,0 +1,35 @@
+{
+  "$schema": "https://getbb.app/schemas/marketplace.schema.json",
+  "schemaVersion": 1,
+  "name": "rasul-bb-plugins",
+  "displayName": "Rasul's BB Plugins",
+  "description": "Personal BB plugins maintained by Rasul Omaroff.",
+  "plugins": [
+    {
+      "id": "hindsight",
+      "displayName": "Hindsight",
+      "description": "(WIP) Shared long-term memory across every BB agent and machine, backed by Hindsight.",
+      "icon": {
+        "url": "./plugins/hindsight/assets/logo.png"
+      },
+      "tags": [
+        "memory",
+        "hindsight",
+        "context"
+      ],
+      "author": {
+        "name": "Rasul Omaroff",
+        "github": "rasulomaroff",
+        "url": "https://github.com/rasulomaroff"
+      },
+      "source": {
+        "git": {
+          "url": "https://github.com/rasulomaroff/bb-plugins.git",
+          "subdir": "plugins/hindsight",
+          "range": ">=0.1.0",
+          "tagPrefix": "hindsight/"
+        }
+      }
+    }
+  ]
+}
