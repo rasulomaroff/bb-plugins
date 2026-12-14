@@ -88,6 +88,7 @@ export function registerRpcSurface({
     if (typeof set.enabled === "boolean") next.enabled = set.enabled;
     if (typeof set.autoRecall === "boolean") next.autoRecall = set.autoRecall;
     if (typeof set.autoRetain === "boolean") next.autoRetain = set.autoRetain;
+    if (typeof set.firstTurnWait === "boolean") next.firstTurnWait = set.firstTurnWait;
     if (Array.isArray(set.recallBanks)) next.recallBanks = set.recallBanks as string[];
     if (Array.isArray(set.retainBanks)) next.retainBanks = set.retainBanks as string[];
     return next;
@@ -115,7 +116,6 @@ export function registerRpcSurface({
           checkedAt,
           latencyMs: health?.latencyMs ?? inspected.latencyMs,
           database: health?.database ?? null,
-          error: null,
           bankCount: 1,
         };
         store.setServerConnection(server.id, connection);
@@ -134,9 +134,8 @@ export function registerRpcSurface({
       const connection: ConnectionStatus = {
         status: "connected",
         checkedAt,
-        latencyMs: health?.latencyMs ?? null,
+        latencyMs: health?.latencyMs ?? 0,
         database: health?.database ?? null,
-        error: null,
         bankCount: banks.length,
       };
       store.setServerConnection(server.id, connection);
@@ -157,14 +156,11 @@ export function registerRpcSurface({
         message +=
           " If this endpoint or key is scoped to one bank, set Pinned bank ID in Edit or paste the bank-scoped URL.";
       }
-      const existingCount = store.getBanks(server.id, { includeDisabled: true }).length;
       const connection: ConnectionStatus = {
         status: "error",
         checkedAt,
         latencyMs: null,
-        database: null,
         error: message,
-        bankCount: existingCount,
       };
       store.setServerConnection(server.id, connection);
       bb.log.warn(`Hindsight bank fetch failed for "${server.id}": ${message}`);
@@ -177,13 +173,18 @@ export function registerRpcSurface({
     explicitOverrides?: ThreadHindsightOverrides,
   ): Promise<NewThreadConfigResponse> {
     const defaults = await readDefaults();
+    const autoRecall = store.getAutoRecallConfig();
     const overrides = explicitOverrides ?? store.getPendingNewThreadOverrides(projectId);
-    const resolved = resolveThreadConfig(defaults, overrides);
+    const resolved = resolveThreadConfig(defaults, overrides, {
+      isChildThread: false,
+      applyFirstTurnWaitToChildThreads: autoRecall.applyFirstTurnWaitToChildThreads,
+    });
     return {
       projectId,
       resolved,
       overrides,
       defaults,
+      autoRecall,
       servers: registry.listServerSummaries(),
       banks: store.getBanks(),
       recallNextTurn: store.hasPendingNewThreadOneShotRecall(projectId),
@@ -195,19 +196,31 @@ export function registerRpcSurface({
     rawMetadata?: unknown,
     signal?: AbortSignal,
   ): Promise<ThreadConfigResponse> {
-    const [defaults, metadata] = await Promise.all([
+    const [defaults, metadata, thread] = await Promise.all([
       readDefaults(),
       rawMetadata !== undefined
         ? Promise.resolve(rawMetadata)
         : bb.sdk.threads.getPluginMetadata({ threadId, signal }),
+      Promise.resolve()
+        .then(() => bb.sdk.threads.get({ threadId, signal }))
+        .catch(() => null),
     ]);
+    const autoRecall = store.getAutoRecallConfig();
+    const isPendingFirstTurn = thread?.status === "pending";
+    const isChildThread = Boolean(thread?.parentThreadId);
     const overrides = parseThreadOverrides(metadata);
-    const resolved = resolveThreadConfig(defaults, overrides);
+    const resolved = resolveThreadConfig(defaults, overrides, {
+      isChildThread,
+      applyFirstTurnWaitToChildThreads: autoRecall.applyFirstTurnWaitToChildThreads,
+    });
     return {
       threadId,
+      isPendingFirstTurn,
+      isChildThread,
       resolved,
       overrides,
       defaults,
+      autoRecall,
       servers: registry.listServerSummaries(),
       banks: store.getBanks(),
       recallNextTurn: store.hasOneShotRecall(threadId),
@@ -282,9 +295,10 @@ export function registerRpcSurface({
         let nextDueAt = now + intervalMs;
 
         for (const server of servers) {
-          const checkedMs = server.connection.checkedAt
-            ? Date.parse(server.connection.checkedAt)
-            : Number.NaN;
+          const checkedMs =
+            server.connection.status !== "unknown"
+              ? Date.parse(server.connection.checkedAt)
+              : Number.NaN;
           if (!Number.isFinite(checkedMs) || now - checkedMs >= intervalMs) {
             dueServers.push(server);
           } else {
@@ -609,6 +623,26 @@ export function registerRpcSurface({
         projectId,
       });
       return buildNewThreadConfigResponse(projectId, {});
+    },
+
+    async stageChildThreadOverrides({ parentThreadId, patch }) {
+      const defaultServerId = store.getDefaultServer()?.id ?? null;
+      const current = store.getPendingChildThreadOverrides(parentThreadId);
+      const overrides = store.setPendingChildThreadOverrides(
+        parentThreadId,
+        applyPatchToOverrides(current, patch, defaultServerId),
+      );
+      bb.realtime.publish(REALTIME_CHANNELS.THREAD_CONFIG_UPDATED, {
+        threadId: parentThreadId,
+      });
+      return { parentThreadId, overrides };
+    },
+
+    async getChildThreadOverrides({ parentThreadId }) {
+      return {
+        parentThreadId,
+        overrides: store.getPendingChildThreadOverrides(parentThreadId),
+      };
     },
 
     async setAutoRecallConfig(input) {

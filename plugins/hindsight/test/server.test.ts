@@ -532,8 +532,7 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
 
     await harness.behavior.callRpc("setMentionConfig", {
       enabledSources: ["pages"],
-      bankScope: "all",
-      customBanks: [],
+      bankScope: { kind: "all" },
     });
 
     const allScopeHits = await mentionProvider!.search({
@@ -592,8 +591,7 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     });
     await harness.behavior.callRpc("setMentionConfig", {
       enabledSources: ["pages"],
-      bankScope: "custom",
-      customBanks: ["cloud/personal", "local/private"],
+      bankScope: { kind: "custom", banks: ["cloud/personal", "local/private"] },
     });
 
     const afterDisable = (await harness.behavior.callRpc("setBankEnabled", {
@@ -603,12 +601,15 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     })) as {
       banks: HindsightBank[];
       defaults: GlobalDefaults;
-      mentions: { customBanks: string[] };
+      mentions: { bankScope: { kind: "custom"; banks: string[] } | { kind: "thread" | "all" } };
     };
     expect(afterDisable.banks.find((b) => b.bankRef === "local/private")?.disabled).toBe(true);
     expect(afterDisable.defaults.defaultRecallBanks).toEqual(["cloud/personal"]);
     expect(afterDisable.defaults.defaultRetainBanks).toEqual([]);
-    expect(afterDisable.mentions.customBanks).toEqual(["cloud/personal"]);
+    expect(afterDisable.mentions.bankScope).toEqual({
+      kind: "custom",
+      banks: ["cloud/personal"],
+    });
 
     // Composer configs exclude disabled banks completely
     const threadWhileDisabled = (await harness.behavior.callRpc("getThreadConfig", {
@@ -700,7 +701,9 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     expect(scopedAdd.server.apiUrl).toBe("https://scoped.hindsight.test");
     expect(scopedAdd.server.pinnedBankId).toBe("team-alpha");
     expect(scopedAdd.server.connection.status).toBe("connected");
-    expect(scopedAdd.server.connection.latencyMs).toBe(19);
+    if (scopedAdd.server.connection.status === "connected") {
+      expect(scopedAdd.server.connection.latencyMs).toBe(19);
+    }
     expect(scopedAdd.banks.some((b) => b.bankRef === "scoped-team/team-alpha")).toBe(true);
 
     const scopedRecall = await harness.behavior.callAgentTool(
@@ -848,13 +851,19 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
 
     // Verify setAutoRecallConfig persists (sync recall mode for deterministic turn tests)
     await harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "recall",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: { strategy: "sync-recall" },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
+      recallTypes: ["observation"],
       maxTokens: 2048,
       maxInjectedChars: 6000,
       minScore: 0.5,
       dedupeWindowTurns: 5,
-      joinTimeoutMs: 3000,
+      excludeCurrentThread: true,
       timeoutMs: 30000,
     });
 
@@ -1013,13 +1022,23 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
 
     // Pre-warmed (Async Background) mode: thread.idle warms memory, next turn consumes cache without a new recall call
     await harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "prewarmed",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 3000,
+          lateDelivery: "next-turn",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
+      recallTypes: ["observation"],
       maxTokens: 2048,
       maxInjectedChars: 6000,
       minScore: null,
       dedupeWindowTurns: 5,
-      joinTimeoutMs: 3000,
+      excludeCurrentThread: true,
       timeoutMs: 30000,
     });
     const callsBeforeIdle = recallCallCount;
@@ -1140,13 +1159,23 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       retainBanks: ["slow-cloud/personal"],
     });
     await slowBase.harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "prewarmed",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 25,
+          lateDelivery: "next-turn",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
+      recallTypes: ["observation"],
       maxTokens: 2048,
       maxInjectedChars: 6000,
       minScore: null,
       dedupeWindowTurns: 5,
-      joinTimeoutMs: 25,
+      excludeCurrentThread: true,
       timeoutMs: 30000,
     });
 
@@ -1570,9 +1599,18 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       retainBanks: [],
     });
 
-    // 1. injectMidTurnSteer = true + active thread -> steers mid-turn and transitions warming -> steered
+    // 1. lateDelivery = "mid-turn-steer" + active thread -> steers mid-turn and transitions warming -> steered
     await harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "prewarmed",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 25,
+          lateDelivery: "mid-turn-steer",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
       recallTypes: ["observation"],
       maxTokens: 2048,
@@ -1580,8 +1618,6 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       minScore: null,
       dedupeWindowTurns: 5,
       excludeCurrentThread: true,
-      joinTimeoutMs: 25,
-      injectMidTurnSteer: true,
       timeoutMs: 10000,
     });
 
@@ -1621,9 +1657,18 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     expect(steeredLogs.entries[0]!.status).toBe("steered");
     expect(steeredLogs.entries[0]!.injectedAt).not.toBeNull();
 
-    // 2. injectMidTurnSteer = false -> skips steer even when thread is active, leaves prewarmed
+    // 2. lateDelivery = "next-turn" -> skips steer even when thread is active, leaves prewarmed
     await harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "prewarmed",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 50,
+          lateDelivery: "next-turn",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
       recallTypes: ["observation"],
       maxTokens: 2048,
@@ -1631,8 +1676,6 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       minScore: null,
       dedupeWindowTurns: 5,
       excludeCurrentThread: true,
-      joinTimeoutMs: 50,
-      injectMidTurnSteer: false,
       timeoutMs: 10000,
     });
 
@@ -1658,7 +1701,16 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     //    - Two queued follow-ups (q_busy_1, q_busy_2) warm in isolated per-message slots WITHOUT
     //      steering the running turn or stealing each other's memories!
     await harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "prewarmed",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 25,
+          lateDelivery: "mid-turn-steer",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
       recallTypes: ["observation"],
       maxTokens: 2048,
@@ -1666,8 +1718,6 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       minScore: null,
       dedupeWindowTurns: 5,
       excludeCurrentThread: true,
-      joinTimeoutMs: 25,
-      injectMidTurnSteer: true,
       timeoutMs: 10000,
     });
     const recallCountBeforeQueued = fakeCalls.filter((c) => c.op === "recall").length;
@@ -1901,7 +1951,16 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       recallBanks: ["cloud/personal"],
     });
     await harness.behavior.callRpc("setAutoRecallConfig", {
-      mode: "prewarmed",
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "inherit" },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 500,
+          lateDelivery: "next-turn",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
       budget: "low",
       recallTypes: ["observation"],
       maxTokens: 2048,
@@ -1909,8 +1968,6 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
       minScore: null,
       dedupeWindowTurns: 5,
       excludeCurrentThread: true,
-      joinTimeoutMs: 500,
-      injectMidTurnSteer: false,
       timeoutMs: 10000,
     });
 
@@ -2038,5 +2095,448 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
     expect(queuedUpdates.some((u) => u.queuedMessageId === "q_boot_held")).toBe(true);
 
     await reloaded.harness.lifecycle.dispose();
+  });
+
+  it("supports custom Turn-1 wait cap, first-turn-only schedule (disabling Turn 2+), and per-child-thread firstTurnWait overrides", async () => {
+    const metadataByThread = new Map<string, Record<string, unknown>>();
+    const threadRecords = new Map<
+      string,
+      {
+        id: string;
+        projectId: string;
+        providerId: string;
+        status: "pending" | "idle" | "active";
+        parentThreadId: string | null;
+      }
+    >();
+    const queuedUpdates: Array<{ threadId: string; queuedMessageId: string; input: unknown[] }> =
+      [];
+    const recallQueries: string[] = [];
+    let recallDelayMs = 80;
+
+    const fakeClient: HindsightClient = {
+      health: async () => ({ status: "ok", database: "ok", latencyMs: 5 }),
+      listBanks: async () => [
+        {
+          bankId: "personal",
+          name: "Personal",
+          mission: null,
+          factCount: 10,
+          displayAlias: null,
+          updatedAt: null,
+          lastWriteAt: null,
+        },
+      ],
+      inspectBank: async (bankId) => ({
+        bank: {
+          bankId,
+          name: bankId,
+          mission: null,
+          factCount: 10,
+          displayAlias: null,
+          updatedAt: null,
+          lastWriteAt: null,
+        },
+        latencyMs: 5,
+      }),
+      recall: async (_bankId, opts) => {
+        recallQueries.push(opts.query);
+        if (recallDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, recallDelayMs));
+        }
+        return [
+          {
+            id: `mem-${recallQueries.length}`,
+            text: `Recalled context for ${opts.query}`,
+            type: "observation",
+            context: null,
+            occurredStart: null,
+            occurredEnd: null,
+            mentionedAt: "2026-12-14T00:00:00Z",
+            tags: [],
+            score: 0.9,
+            metadata: {},
+          },
+        ];
+      },
+      reflect: async (_bankId, opts) => {
+        recallQueries.push(`reflect:${opts.query}`);
+        return { text: `Reflected summary for ${opts.query}` };
+      },
+      retain: async () => ({ success: true, async: true, operationId: null }),
+      searchPages: async () => [],
+      listPageTree: async () => [],
+      getPage: async () => ({
+        id: "p",
+        name: "p",
+        type: "page",
+        description: null,
+        tags: [],
+        body: "",
+        markdown: "",
+      }),
+      listMentalModels: async () => [],
+      getMentalModel: async () => ({
+        id: "m",
+        bankId: "personal",
+        name: "m",
+        sourceQuery: null,
+        content: "",
+        tags: [],
+        lastRefreshedAt: null,
+        isStale: false,
+      }),
+      listDirectives: async () => [],
+      getDirective: async () => ({
+        id: "d",
+        bankId: "personal",
+        name: "d",
+        content: "",
+        priority: 0,
+        isActive: true,
+        tags: [],
+      }),
+    };
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "hindsight",
+      agentSkillIds: [HINDSIGHT_SKILL_NAME],
+      experimental_declaredIconNames: ["recall", "reflect"],
+      settings: {
+        autoRecall: true,
+        autoRetain: false,
+        recallBudget: "mid",
+        reflectBudget: "mid",
+        timeoutMs: 10000,
+      },
+      sdk: {
+        providers: { list: async () => [] },
+        threads: {
+          get: async ({ threadId }) =>
+            (threadRecords.get(threadId) ?? {
+              id: threadId,
+              projectId: "proj_1",
+              providerId: "pi",
+              status: "pending",
+              parentThreadId: null,
+            }) as never,
+          getPluginMetadata: async ({ threadId }) =>
+            (metadataByThread.get(threadId) ?? {}) as never,
+          updatePluginMetadata: async ({ threadId, set, remove }) => {
+            const cur = { ...(metadataByThread.get(threadId) ?? {}) };
+            if (set) Object.assign(cur, set);
+            if (remove) {
+              for (const k of remove) delete cur[k];
+            }
+            metadataByThread.set(threadId, cur);
+            return cur as never;
+          },
+          queuedMessages: {
+            update: async (args) => {
+              queuedUpdates.push({
+                threadId: args.threadId,
+                queuedMessageId: args.queuedMessageId,
+                input: [...(args.input ?? [])],
+              });
+              return {} as never;
+            },
+          },
+        },
+      },
+    });
+
+    const plugin = createHindsightPlugin({ createClient: () => fakeClient });
+    await plugin(bb);
+
+    await harness.behavior.callRpc("addServer", {
+      name: "Cloud",
+      apiUrl: "https://cloud.hindsight.test",
+      apiKey: "key",
+      isDefault: true,
+    });
+    await harness.behavior.callRpc("setDefaultBanks", {
+      recallBanks: ["cloud/personal"],
+      retainBanks: [],
+    });
+
+    const dispatchHook = harness.inspection.registrations.hooks["message.dispatch"]!;
+
+    // 1. Every-turn with custom Turn-1 wait cap (1000ms) + fast Turn 2+ (0ms wait cap):
+    await harness.behavior.callRpc("setAutoRecallConfig", {
+      schedule: {
+        kind: "every-turn",
+        firstTurn: { mode: "custom", strategy: "recall", waitCapMs: 1000 },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 0,
+          lateDelivery: "next-turn",
+        },
+      },
+      applyFirstTurnWaitToChildThreads: true,
+      budget: "low",
+      recallTypes: ["observation"],
+      maxTokens: 2048,
+      maxInjectedChars: 6000,
+      minScore: null,
+      dedupeWindowTurns: 5,
+      excludeCurrentThread: true,
+      timeoutMs: 10000,
+    });
+
+    // Turn 1 (`status: "pending"`) MUST wait up to 1000ms and attach the 80ms recall right onto Turn 1!
+    threadRecords.set("thr_ft_1", {
+      id: "thr_ft_1",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "pending",
+      parentThreadId: null,
+    });
+    const t1Decision = await dispatchHook({
+      initiator: "user",
+      attempt: "start-turn",
+      thread: threadRecords.get("thr_ft_1") as never,
+      input: {
+        text: "First turn architecture question",
+        blocks: [{ type: "text", text: "First turn architecture question", mentions: [] }],
+      },
+      queuedMessages: [],
+      requestedExecution: {} as never,
+    } as never);
+    expect(t1Decision).toEqual({ action: "wait", reason: "Recalling Hindsight memory…" });
+
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_ft_1",
+        threadId: "thr_ft_1",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 1000,
+        waitingOn: { kind: "plugin", pluginId: "hindsight", reason: "Recalling Hindsight memory…" },
+        content: [{ type: "text", text: "First turn architecture question", mentions: [] }],
+      } as never,
+    });
+    expect(queuedUpdates.some((u) => u.queuedMessageId === "q_ft_1")).toBe(true);
+
+    // Turn 2 (`status: "idle"`) uses 0ms `joinTimeoutMs` -> proceeds immediately without holding!
+    threadRecords.set("thr_ft_1", {
+      id: "thr_ft_1",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "idle",
+      parentThreadId: null,
+    });
+    const t2Decision = await dispatchHook({
+      initiator: "user",
+      attempt: "start-turn",
+      thread: threadRecords.get("thr_ft_1") as never,
+      input: {
+        text: "Second turn quick follow-up",
+        blocks: [{ type: "text", text: "Second turn quick follow-up", mentions: [] }],
+      },
+      queuedMessages: [],
+      requestedExecution: {} as never,
+    } as never);
+    expect(t2Decision).toEqual({ action: "proceed" });
+    await new Promise((r) => setTimeout(r, 120));
+
+    // 2. First-turn-only mode (disables Turn 2+ recalls AND background pre-warming!):
+    recallDelayMs = 5;
+    await harness.behavior.callRpc("setAutoRecallConfig", {
+      schedule: {
+        kind: "first-turn-only",
+        firstTurn: { strategy: "recall", waitCapMs: 15000, lateDelivery: "drop" },
+      },
+      applyFirstTurnWaitToChildThreads: true,
+      budget: "low",
+      recallTypes: ["observation"],
+      maxTokens: 2048,
+      maxInjectedChars: 6000,
+      minScore: null,
+      dedupeWindowTurns: 5,
+      excludeCurrentThread: true,
+      timeoutMs: 10000,
+    });
+
+    const queriesBeforeFto = recallQueries.length;
+    threadRecords.set("thr_fto", {
+      id: "thr_fto",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "pending",
+      parentThreadId: null,
+    });
+    expect(
+      await dispatchHook({
+        initiator: "user",
+        attempt: "start-turn",
+        thread: threadRecords.get("thr_fto") as never,
+        input: {
+          text: "Turn 1 on first-turn-only thread",
+          blocks: [{ type: "text", text: "Turn 1 on first-turn-only thread", mentions: [] }],
+        },
+        queuedMessages: [],
+        requestedExecution: {} as never,
+      } as never),
+    ).toEqual({ action: "wait", reason: "Recalling Hindsight memory…" });
+
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_fto_1",
+        threadId: "thr_fto",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 2000,
+        waitingOn: { kind: "plugin", pluginId: "hindsight", reason: "Recalling Hindsight memory…" },
+        content: [{ type: "text", text: "Turn 1 on first-turn-only thread", mentions: [] }],
+      } as never,
+    });
+    expect(recallQueries.length).toBe(queriesBeforeFto + 1);
+    expect(queuedUpdates.some((u) => u.queuedMessageId === "q_fto_1")).toBe(true);
+
+    // Turn 2 (`status: "idle"`), `thread.idle`, and waiting queued follow-ups trigger ZERO recall calls!
+    threadRecords.set("thr_fto", {
+      id: "thr_fto",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "idle",
+      parentThreadId: null,
+    });
+    expect(
+      await dispatchHook({
+        initiator: "user",
+        attempt: "start-turn",
+        thread: threadRecords.get("thr_fto") as never,
+        input: {
+          text: "Turn 2 should skip recall completely",
+          blocks: [{ type: "text", text: "Turn 2 should skip recall completely", mentions: [] }],
+        },
+        queuedMessages: [],
+        requestedExecution: {} as never,
+      } as never),
+    ).toEqual({ action: "proceed" });
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: threadRecords.get("thr_fto") as never,
+      lastAssistantText: "Done with Turn 1",
+    });
+    await harness.behavior.emitThreadEvent("message.queued", {
+      entry: {
+        id: "q_fto_wait",
+        threadId: "thr_fto",
+        initiator: "user",
+        groupWithNext: false,
+        updatedAt: 2100,
+        waitingOn: { kind: "thread-busy" },
+        content: [{ type: "text", text: "Queued Turn 2 follow-up", mentions: [] }],
+      } as never,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(recallQueries.length).toBe(queriesBeforeFto + 1);
+
+    // 3. Child thread `firstTurnWait`: default ON, staged override OFF for one child, explicit metadata ON when global OFF
+    // 3a. Default ON -> child thread gets Turn-1 wait
+    threadRecords.set("thr_child_default", {
+      id: "thr_child_default",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "pending",
+      parentThreadId: "thr_parent_main",
+    });
+    expect(
+      await dispatchHook({
+        initiator: "user",
+        attempt: "start-turn",
+        thread: threadRecords.get("thr_child_default") as never,
+        input: {
+          text: "Child task inheriting default first-turn wait",
+          blocks: [
+            { type: "text", text: "Child task inheriting default first-turn wait", mentions: [] },
+          ],
+        },
+        queuedMessages: [],
+        requestedExecution: {} as never,
+      } as never),
+    ).toEqual({ action: "wait", reason: "Recalling Hindsight memory…" });
+
+    // 3b. Stage `firstTurnWait: false` before spawning child -> child skips Turn-1 wait atomically!
+    await harness.behavior.callRpc("stageChildThreadOverrides", {
+      parentThreadId: "thr_parent_main",
+      patch: { firstTurnWait: false },
+    });
+    threadRecords.set("thr_child_opt_out", {
+      id: "thr_child_opt_out",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "pending",
+      parentThreadId: "thr_parent_main",
+    });
+    await harness.behavior.emitThreadEvent("thread.created", {
+      thread: threadRecords.get("thr_child_opt_out") as never,
+    });
+    expect(metadataByThread.get("thr_child_opt_out")).toEqual({ firstTurnWait: false });
+    expect(
+      await dispatchHook({
+        initiator: "user",
+        attempt: "start-turn",
+        thread: threadRecords.get("thr_child_opt_out") as never,
+        input: {
+          text: "Child task launched with firstTurnWait disabled",
+          blocks: [
+            {
+              type: "text",
+              text: "Child task launched with firstTurnWait disabled",
+              mentions: [],
+            },
+          ],
+        },
+        queuedMessages: [],
+        requestedExecution: {} as never,
+      } as never),
+    ).toEqual({ action: "proceed" });
+
+    // 3c. Global child default OFF, but launching a child with explicit `firstTurnWait: true` still waits!
+    await harness.behavior.callRpc("setAutoRecallConfig", {
+      schedule: {
+        kind: "first-turn-only",
+        firstTurn: { strategy: "recall", waitCapMs: 15000, lateDelivery: "drop" },
+      },
+      applyFirstTurnWaitToChildThreads: false,
+      budget: "low",
+      recallTypes: ["observation"],
+      maxTokens: 2048,
+      maxInjectedChars: 6000,
+      minScore: null,
+      dedupeWindowTurns: 5,
+      excludeCurrentThread: true,
+      timeoutMs: 10000,
+    });
+    threadRecords.set("thr_child_opt_in", {
+      id: "thr_child_opt_in",
+      projectId: "proj_1",
+      providerId: "pi",
+      status: "pending",
+      parentThreadId: "thr_parent_main",
+    });
+    metadataByThread.set("thr_child_opt_in", { firstTurnWait: true });
+    expect(
+      await dispatchHook({
+        initiator: "user",
+        attempt: "start-turn",
+        thread: threadRecords.get("thr_child_opt_in") as never,
+        input: {
+          text: "Child task launched with firstTurnWait explicitly enabled",
+          blocks: [
+            {
+              type: "text",
+              text: "Child task launched with firstTurnWait explicitly enabled",
+              mentions: [],
+            },
+          ],
+        },
+        queuedMessages: [],
+        requestedExecution: {} as never,
+      } as never),
+    ).toEqual({ action: "wait", reason: "Recalling Hindsight memory…" });
+
+    await harness.lifecycle.dispose();
   });
 });

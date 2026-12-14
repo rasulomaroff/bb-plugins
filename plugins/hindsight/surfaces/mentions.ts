@@ -51,11 +51,11 @@ export function registerMentionsSurface({
 
     const defaultServerId = store.getDefaultServer()?.id ?? null;
     const mentionConfig = store.getMentionConfig();
-    if (mentionConfig.bankScope === "custom") {
-      return mentionConfig.customBanks.slice(0, MAX_BANKS_QUERIED);
+    if (mentionConfig.bankScope.kind === "custom") {
+      return mentionConfig.bankScope.banks.slice(0, MAX_BANKS_QUERIED);
     }
 
-    if (mentionConfig.bankScope === "all") {
+    if (mentionConfig.bankScope.kind === "all") {
       const privateServerIds = new Set(
         store
           .listServers()

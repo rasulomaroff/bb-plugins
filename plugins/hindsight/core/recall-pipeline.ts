@@ -52,6 +52,8 @@ export interface RunRecallPipelineInput {
   excludeThreadIds?: readonly string[];
   /** Override mode when e.g. pre-warmed cache missed and falls back to recall. */
   effectiveMode?: AutoRecallMode;
+  /** When `effectiveMode === "reflect"`, whether to fall back to fast recall on reflect error (default true). */
+  fallbackToRecall?: boolean;
   /** Memory IDs already injected in recent turns of this thread (for sliding-window dedupe). */
   recentMemoryIds?: ReadonlySet<string>;
   /** Optional per-request HTTP timeout override (defaults to `config.timeoutMs`). */
@@ -323,11 +325,26 @@ function isExclusivelyFromExcludedThreads(
  * Execute the full composable Phase 3 recall/reflect pipeline across one or
  * more Hindsight bank targets.
  */
+function defaultPipelineModeForConfig(config: AutoRecallConfig): AutoRecallMode {
+  if (config.schedule.kind === "first-turn-only") {
+    return config.schedule.firstTurn.strategy === "reflect" ? "reflect" : "recall";
+  }
+  switch (config.schedule.subsequentTurns.strategy) {
+    case "prewarmed":
+      return "prewarmed";
+    case "sync-reflect":
+      return "reflect";
+    case "sync-recall":
+      return "recall";
+  }
+}
+
 export async function runRecallPipeline(
   input: RunRecallPipelineInput,
 ): Promise<RecallPipelineOutput> {
   const startedAt = Date.now();
-  const mode = input.effectiveMode ?? input.config.mode;
+  const mode = input.effectiveMode ?? defaultPipelineModeForConfig(input.config);
+  const allowReflectFallback = input.fallbackToRecall ?? true;
   const banks = input.targets.map((t) => t.bankRef);
   const excludedThreadIdList = Array.from(
     new Set(
@@ -385,6 +402,9 @@ export async function runRecallPipeline(
           });
           return { kind: "reflect" as const, target, text: res.text.trim() };
         } catch (reflectErr) {
+          if (!allowReflectFallback) {
+            throw reflectErr;
+          }
           // Graceful fallback to fast recall on the same bank when reflect fails.
           try {
             const recalled = await target.client.recall(target.bankId, {

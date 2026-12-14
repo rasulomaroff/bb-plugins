@@ -37,7 +37,6 @@ import {
   REALTIME_CHANNELS,
   RETAIN_TAG_PLACEHOLDERS,
   type AutoRecallConfig,
-  type AutoRecallMode,
   type AutoRetainConfig,
   type HindsightBank,
   type HindsightBudget,
@@ -47,7 +46,9 @@ import {
   type MentionSourceId,
   type PluginStateResponse,
   type RecallFactType,
+  type RecallSchedule,
   type SecretGuardMode,
+  type SubsequentTurnsPolicy,
 } from "@/shared/types";
 import { BankMultiSelect } from "../components/BankMultiSelect";
 import { HindsightMark } from "../components/HindsightMark";
@@ -575,7 +576,23 @@ interface AutoRecallCardProps {
 }
 
 function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
-  const [joinSec, setJoinSec] = useState(() => formatSecondsField(config.joinTimeoutMs));
+  const schedule = config.schedule;
+  const isFirstTurnOnly = schedule.kind === "first-turn-only";
+  const currentFirstTurnWaitMs =
+    schedule.kind === "first-turn-only"
+      ? schedule.firstTurn.waitCapMs
+      : schedule.firstTurn.mode === "custom"
+        ? schedule.firstTurn.waitCapMs
+        : 15000;
+  const currentJoinTimeoutMs =
+    schedule.kind === "every-turn" && schedule.subsequentTurns.strategy === "prewarmed"
+      ? schedule.subsequentTurns.joinTimeoutMs
+      : 3000;
+
+  const [firstTurnSec, setFirstTurnSec] = useState(() =>
+    formatSecondsField(currentFirstTurnWaitMs),
+  );
+  const [joinSec, setJoinSec] = useState(() => formatSecondsField(currentJoinTimeoutMs));
   const [timeoutSec, setTimeoutSec] = useState(() => formatSecondsField(config.timeoutMs));
   const [maxTokens, setMaxTokens] = useState(() => String(config.maxTokens));
   const [maxChars, setMaxChars] = useState(() => String(config.maxInjectedChars));
@@ -585,14 +602,16 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
   const [dedupeTurns, setDedupeTurns] = useState(() => String(config.dedupeWindowTurns));
 
   useEffect(() => {
-    setJoinSec(formatSecondsField(config.joinTimeoutMs));
+    setFirstTurnSec(formatSecondsField(currentFirstTurnWaitMs));
+    setJoinSec(formatSecondsField(currentJoinTimeoutMs));
     setTimeoutSec(formatSecondsField(config.timeoutMs));
     setMaxTokens(String(config.maxTokens));
     setMaxChars(String(config.maxInjectedChars));
     setMinScore(config.minScore === null ? "" : String(config.minScore));
     setDedupeTurns(String(config.dedupeWindowTurns));
   }, [
-    config.joinTimeoutMs,
+    currentFirstTurnWaitMs,
+    currentJoinTimeoutMs,
     config.timeoutMs,
     config.maxTokens,
     config.maxInjectedChars,
@@ -650,6 +669,55 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
     void onSave({ ...config, recallTypes: next });
   }
 
+  function saveSchedule(nextSchedule: RecallSchedule) {
+    void onSave({ ...config, schedule: nextSchedule });
+  }
+
+  function switchScheduleKind(kind: RecallSchedule["kind"]) {
+    if (schedule.kind === kind) return;
+    if (schedule.kind === "every-turn") {
+      const waitCapMs =
+        schedule.firstTurn.mode === "custom" ? schedule.firstTurn.waitCapMs : 15000;
+      const strategy =
+        schedule.firstTurn.mode === "custom"
+          ? schedule.firstTurn.strategy
+          : schedule.subsequentTurns.strategy === "sync-reflect"
+            ? "reflect"
+            : "recall";
+      saveSchedule({
+        kind: "first-turn-only",
+        firstTurn:
+          strategy === "reflect"
+            ? { strategy: "reflect", waitCapMs, fallbackToRecall: true }
+            : { strategy: "recall", waitCapMs, lateDelivery: "drop" },
+      });
+    } else {
+      const waitCapMs = schedule.firstTurn.waitCapMs;
+      const strategy = schedule.firstTurn.strategy;
+      saveSchedule({
+        kind: "every-turn",
+        firstTurn: { mode: "custom", strategy, waitCapMs },
+        subsequentTurns: {
+          strategy: "prewarmed",
+          joinTimeoutMs: 3000,
+          lateDelivery: "next-turn",
+        },
+      });
+    }
+  }
+
+  function switchSubsequentStrategy(strategy: SubsequentTurnsPolicy["strategy"]) {
+    if (schedule.kind !== "every-turn") return;
+    if (schedule.subsequentTurns.strategy === strategy) return;
+    const nextSub: SubsequentTurnsPolicy =
+      strategy === "prewarmed"
+        ? { strategy: "prewarmed", joinTimeoutMs: 3000, lateDelivery: "next-turn" }
+        : strategy === "sync-reflect"
+          ? { strategy: "sync-reflect" }
+          : { strategy: "sync-recall" };
+    saveSchedule({ ...schedule, subsequentTurns: nextSub });
+  }
+
   const factTypesSummary =
     config.recallTypes.length === 0 ||
     config.recallTypes.length === ALL_RECALL_FACT_TYPES.length
@@ -658,30 +726,32 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
         ? "Observations only"
         : `${config.recallTypes.length} types`;
 
+  const showChildThreadToggle =
+    schedule.kind === "first-turn-only" || schedule.firstTurn.mode === "custom";
+  const isAsyncPrewarmed =
+    schedule.kind === "every-turn" && schedule.subsequentTurns.strategy === "prewarmed";
+
   return (
     <SettingsList
       title="Auto-Recall Pipeline"
       description="Automatically injects an agent-only <hindsight-memory> block before eligible turns (invisible in chat). Fact types also apply to hindsight_recall tool defaults."
     >
       <SettingsListItem
-        title="Mode"
+        title="Recall schedule"
         description={
-          config.mode === "prewarmed"
-            ? "Async background prefetch: waits up to the Turn wait cap, never aborts slow banks, and attaches cached memory instantly on the next turn."
-            : config.mode === "reflect"
-              ? "Runs Hindsight Reflect synchronously before each turn for synthesized context (falls back to Recall on error)."
-              : "Runs Hindsight Recall synchronously before each turn and waits up to the Recall timeout."
+          isFirstTurnOnly
+            ? "Only recalls on Turn 1 of a new thread (up to the Turn 1 wait cap). Turns 2+ skip automatic recall and background pre-warming."
+            : "Recalls across the full thread lifecycle, with optional longer wait on Turn 1 and fast pre-warming on Turns 2+."
         }
         control={
           <div className="flex flex-wrap items-center gap-1">
             {(
               [
-                { value: "prewarmed", label: "Async (Background)" },
-                { value: "recall", label: "Sync Recall" },
-                { value: "reflect", label: "Sync Reflect" },
-              ] as const satisfies readonly { value: AutoRecallMode; label: string }[]
+                { value: "every-turn", label: "Every turn" },
+                { value: "first-turn-only", label: "First turn only" },
+              ] as const satisfies readonly { value: RecallSchedule["kind"]; label: string }[]
             ).map((option) => {
-              const active = config.mode === option.value;
+              const active = schedule.kind === option.value;
               return (
                 <Button
                   key={option.value}
@@ -689,11 +759,11 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
                   size="sm"
                   variant={active ? "secondary" : "ghost"}
                   className={cn(
-                    "h-7 px-2 text-xs",
+                    "h-7 px-2.5 text-xs",
                     !active && "text-muted-foreground",
                   )}
                   disabled={busy}
-                  onClick={() => void onSave({ ...config, mode: option.value })}
+                  onClick={() => switchScheduleKind(option.value)}
                 >
                   {option.label}
                 </Button>
@@ -703,9 +773,442 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
         }
       />
 
+      {schedule.kind === "first-turn-only" ? (
+        <>
+          <SettingsListItem
+            title="First-turn strategy"
+            description={
+              schedule.firstTurn.strategy === "reflect"
+                ? "Synthesizes a Turn 1 reflection across memories before the first response."
+                : "Runs Hindsight Recall on Turn 1 and attaches results if ready within the wait cap."
+            }
+            control={
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { value: "recall", label: "Recall" },
+                    { value: "reflect", label: "Reflect" },
+                  ] as const
+                ).map((option) => {
+                  const active = schedule.firstTurn.strategy === option.value;
+                  return (
+                    <Button
+                      key={option.value}
+                      type="button"
+                      size="sm"
+                      variant={active ? "secondary" : "ghost"}
+                      className={cn(
+                        "h-7 px-2.5 text-xs",
+                        !active && "text-muted-foreground",
+                      )}
+                      disabled={busy}
+                      onClick={() => {
+                        if (active) return;
+                        const waitCapMs = schedule.firstTurn.waitCapMs;
+                        saveSchedule({
+                          kind: "first-turn-only",
+                          firstTurn:
+                            option.value === "reflect"
+                              ? { strategy: "reflect", waitCapMs, fallbackToRecall: true }
+                              : { strategy: "recall", waitCapMs, lateDelivery: "drop" },
+                        });
+                      }}
+                    >
+                      {option.label}
+                    </Button>
+                  );
+                })}
+              </div>
+            }
+          />
+
+          <SettingsListItem
+            title="First-turn wait cap"
+            description="Max seconds to wait on Turn 1 of a new thread so initial memories attach before the agent starts (1–120)."
+            control={
+              <NumberUnitInput
+                value={firstTurnSec}
+                unit="sec"
+                ariaLabel="First-turn wait cap in seconds"
+                step="1"
+                min={1}
+                max={120}
+                disabled={busy}
+                onChange={setFirstTurnSec}
+                onCommit={() =>
+                  commitNumberField(firstTurnSec, {
+                    min: 1,
+                    max: 120,
+                    label: "First-turn wait cap",
+                    currentRaw: formatSecondsField(schedule.firstTurn.waitCapMs),
+                    reset: setFirstTurnSec,
+                    apply: (val) => ({
+                      ...config,
+                      schedule: {
+                        kind: "first-turn-only",
+                        firstTurn: {
+                          ...schedule.firstTurn,
+                          waitCapMs: Math.round((val ?? 15) * 1000),
+                        },
+                      },
+                    }),
+                  })
+                }
+              />
+            }
+          />
+
+          {schedule.firstTurn.strategy === "recall" ? (
+            <SettingsListItem
+              title="If Turn 1 exceeds wait cap"
+              description="Turn 1 releases cleanly at the wait cap. Choose whether late memories are dropped or delivered via an experimental mid-turn steer."
+              control={
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { value: "drop", label: "Drop" },
+                      { value: "mid-turn-steer", label: "Mid-turn steer" },
+                    ] as const
+                  ).map((option) => {
+                    const active =
+                      schedule.firstTurn.strategy === "recall" &&
+                      schedule.firstTurn.lateDelivery === option.value;
+                    return (
+                      <Button
+                        key={option.value}
+                        type="button"
+                        size="sm"
+                        variant={active ? "secondary" : "ghost"}
+                        className={cn(
+                          "h-7 px-2.5 text-xs",
+                          !active && "text-muted-foreground",
+                        )}
+                        disabled={busy}
+                        onClick={() => {
+                          if (schedule.firstTurn.strategy !== "recall" || active) return;
+                          saveSchedule({
+                            kind: "first-turn-only",
+                            firstTurn: {
+                              ...schedule.firstTurn,
+                              lateDelivery: option.value,
+                            },
+                          });
+                        }}
+                      >
+                        {option.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+              }
+            />
+          ) : (
+            <SettingsListItem
+              title="Fallback to Recall on Reflect error"
+              description="If Turn 1 Reflect fails or times out, fall back to raw Hindsight Recall automatically."
+              control={
+                <Switch
+                  aria-label="Fallback to Recall on Reflect error"
+                  checked={schedule.firstTurn.fallbackToRecall}
+                  disabled={busy}
+                  onCheckedChange={(checked) => {
+                    if (schedule.firstTurn.strategy !== "reflect") return;
+                    saveSchedule({
+                      kind: "first-turn-only",
+                      firstTurn: {
+                        ...schedule.firstTurn,
+                        fallbackToRecall: checked,
+                      },
+                    });
+                  }}
+                />
+              }
+            />
+          )}
+        </>
+      ) : (
+        <>
+          <SettingsListItem
+            title="Turns 2+ mode"
+            description={
+              schedule.subsequentTurns.strategy === "prewarmed"
+                ? "Async background prefetch: waits up to the Turn wait cap, pre-warms queued messages and idle turns in SQLite, and attaches cached memory in ~1 ms."
+                : schedule.subsequentTurns.strategy === "sync-reflect"
+                  ? "Runs Hindsight Reflect synchronously before each turn (falls back to Recall on error)."
+                  : "Runs Hindsight Recall synchronously before each turn up to the HTTP timeout."
+            }
+            control={
+              <div className="flex flex-wrap items-center gap-1">
+                {(
+                  [
+                    { value: "prewarmed", label: "Async (Background)" },
+                    { value: "sync-recall", label: "Sync Recall" },
+                    { value: "sync-reflect", label: "Sync Reflect" },
+                  ] as const satisfies readonly {
+                    value: SubsequentTurnsPolicy["strategy"];
+                    label: string;
+                  }[]
+                ).map((option) => {
+                  const active = schedule.subsequentTurns.strategy === option.value;
+                  return (
+                    <Button
+                      key={option.value}
+                      type="button"
+                      size="sm"
+                      variant={active ? "secondary" : "ghost"}
+                      className={cn(
+                        "h-7 px-2 text-xs",
+                        !active && "text-muted-foreground",
+                      )}
+                      disabled={busy}
+                      onClick={() => switchSubsequentStrategy(option.value)}
+                    >
+                      {option.label}
+                    </Button>
+                  );
+                })}
+              </div>
+            }
+          />
+
+          <SettingsListItem
+            title="First-turn wait cap"
+            description="Wait longer on a brand-new thread's very first message so initial memories attach before Turn 1 starts, while Turns 2+ stay fast."
+            control={
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={schedule.firstTurn.mode === "inherit" ? "secondary" : "ghost"}
+                  className={cn(
+                    "h-7 px-2 text-xs",
+                    schedule.firstTurn.mode !== "inherit" && "text-muted-foreground",
+                  )}
+                  disabled={busy}
+                  onClick={() =>
+                    saveSchedule({
+                      ...schedule,
+                      firstTurn: { mode: "inherit" },
+                    })
+                  }
+                >
+                  Same as normal
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={schedule.firstTurn.mode === "custom" ? "secondary" : "ghost"}
+                  className={cn(
+                    "h-7 px-2 text-xs",
+                    schedule.firstTurn.mode !== "custom" && "text-muted-foreground",
+                  )}
+                  disabled={busy}
+                  onClick={() => {
+                    if (schedule.firstTurn.mode === "custom") return;
+                    saveSchedule({
+                      ...schedule,
+                      firstTurn: {
+                        mode: "custom",
+                        strategy: "recall",
+                        waitCapMs: 15000,
+                      },
+                    });
+                  }}
+                >
+                  Custom
+                </Button>
+                {schedule.firstTurn.mode === "custom" ? (
+                  <NumberUnitInput
+                    value={firstTurnSec}
+                    unit="sec"
+                    ariaLabel="First-turn wait cap in seconds"
+                    step="1"
+                    min={1}
+                    max={120}
+                    disabled={busy}
+                    onChange={setFirstTurnSec}
+                    onCommit={() => {
+                      if (schedule.firstTurn.mode !== "custom") return;
+                      const ft = schedule.firstTurn;
+                      commitNumberField(firstTurnSec, {
+                        min: 1,
+                        max: 120,
+                        label: "First-turn wait cap",
+                        currentRaw: formatSecondsField(ft.waitCapMs),
+                        reset: setFirstTurnSec,
+                        apply: (val) => ({
+                          ...config,
+                          schedule: {
+                            ...schedule,
+                            firstTurn: {
+                              ...ft,
+                              waitCapMs: Math.round((val ?? 15) * 1000),
+                            },
+                          },
+                        }),
+                      });
+                    }}
+                  />
+                ) : null}
+              </div>
+            }
+          />
+
+          {schedule.firstTurn.mode === "custom" ? (
+            <SettingsListItem
+              title="First-turn strategy"
+              description="Choose Recall (fast semantic lookup) or Reflect (synthesized overview) for Turn 1."
+              control={
+                <div className="flex flex-wrap items-center gap-1">
+                  {(
+                    [
+                      { value: "recall", label: "Recall" },
+                      { value: "reflect", label: "Reflect" },
+                    ] as const
+                  ).map((option) => {
+                    const active =
+                      schedule.firstTurn.mode === "custom" &&
+                      schedule.firstTurn.strategy === option.value;
+                    return (
+                      <Button
+                        key={option.value}
+                        type="button"
+                        size="sm"
+                        variant={active ? "secondary" : "ghost"}
+                        className={cn(
+                          "h-7 px-2.5 text-xs",
+                          !active && "text-muted-foreground",
+                        )}
+                        disabled={busy}
+                        onClick={() => {
+                          if (schedule.firstTurn.mode !== "custom" || active) return;
+                          saveSchedule({
+                            ...schedule,
+                            firstTurn: {
+                              ...schedule.firstTurn,
+                              strategy: option.value,
+                            },
+                          });
+                        }}
+                      >
+                        {option.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+              }
+            />
+          ) : null}
+
+          {schedule.subsequentTurns.strategy === "prewarmed" ? (
+            <>
+              <SettingsListItem
+                title="Turn 2+ wait cap (async)"
+                description="Max seconds to wait for an in-flight recall on Turns 2+ before releasing the turn (0 = never wait; recall keeps running in background)."
+                control={
+                  <NumberUnitInput
+                    value={joinSec}
+                    unit="sec"
+                    ariaLabel="Turn wait cap in seconds"
+                    inputMode="decimal"
+                    step="0.5"
+                    min={0}
+                    max={15}
+                    disabled={busy}
+                    onChange={setJoinSec}
+                    onCommit={() => {
+                      if (schedule.subsequentTurns.strategy !== "prewarmed") return;
+                      const sub = schedule.subsequentTurns;
+                      commitNumberField(joinSec, {
+                        min: 0,
+                        max: 15,
+                        label: "Turn wait cap",
+                        currentRaw: formatSecondsField(sub.joinTimeoutMs),
+                        reset: setJoinSec,
+                        apply: (val) => ({
+                          ...config,
+                          schedule: {
+                            ...schedule,
+                            subsequentTurns: {
+                              ...sub,
+                              joinTimeoutMs: Math.round((val ?? 0) * 1000),
+                            },
+                          },
+                        }),
+                      });
+                    }}
+                  />
+                }
+              />
+
+              <SettingsListItem
+                title="Late background recall delivery"
+                description="When an async recall finishes after the wait cap, hold it ready for the next turn (default) or inject mid-turn via an experimental agent-only steer."
+                control={
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        { value: "next-turn", label: "Next turn" },
+                        { value: "mid-turn-steer", label: "Mid-turn steer" },
+                      ] as const
+                    ).map((option) => {
+                      const active =
+                        schedule.subsequentTurns.strategy === "prewarmed" &&
+                        schedule.subsequentTurns.lateDelivery === option.value;
+                      return (
+                        <Button
+                          key={option.value}
+                          type="button"
+                          size="sm"
+                          variant={active ? "secondary" : "ghost"}
+                          className={cn(
+                            "h-7 px-2.5 text-xs",
+                            !active && "text-muted-foreground",
+                          )}
+                          disabled={busy}
+                          onClick={() => {
+                            if (schedule.subsequentTurns.strategy !== "prewarmed" || active) return;
+                            saveSchedule({
+                              ...schedule,
+                              subsequentTurns: {
+                                ...schedule.subsequentTurns,
+                                lateDelivery: option.value,
+                              },
+                            });
+                          }}
+                        >
+                          {option.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                }
+              />
+            </>
+          ) : null}
+        </>
+      )}
+
+      {showChildThreadToggle ? (
+        <SettingsListItem
+          title="Apply Turn-1 wait to child threads"
+          description="Default behavior for spawned child threads (on by default). Can also be overridden per child thread on launch or in the composer."
+          control={
+            <Switch
+              aria-label="Apply first-turn wait to child threads by default"
+              checked={config.applyFirstTurnWaitToChildThreads}
+              disabled={busy}
+              onCheckedChange={(checked) =>
+                void onSave({ ...config, applyFirstTurnWaitToChildThreads: checked })
+              }
+            />
+          }
+        />
+      ) : null}
+
       <SettingsListItem
         title="Auto-recall budget"
-        description="Retrieval depth for automatic per-turn injection (separate from agent tool Recall/Reflect budgets)."
+        description="Retrieval depth for automatic recall injection (separate from agent tool Recall/Reflect budgets)."
         control={
           <div className="flex flex-wrap items-center gap-1">
             {(
@@ -779,49 +1282,12 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
         }
       />
 
-      {config.mode === "prewarmed" ? (
-        <SettingsListItem
-          title="Turn wait cap (async)"
-          description="Max seconds to wait for an in-flight recall before releasing the turn (0 = never wait; recall keeps running in background)."
-          control={
-            <NumberUnitInput
-              value={joinSec}
-              unit="sec"
-              ariaLabel="Turn wait cap in seconds"
-              inputMode="decimal"
-              step="0.5"
-              min={0}
-              max={15}
-              disabled={busy}
-              onChange={setJoinSec}
-              onCommit={() =>
-                commitNumberField(joinSec, {
-                  min: 0,
-                  max: 15,
-                  label: "Turn wait cap",
-                  currentRaw: formatSecondsField(config.joinTimeoutMs),
-                  reset: setJoinSec,
-                  apply: (val) => ({
-                    ...config,
-                    joinTimeoutMs: Math.round((val ?? 0) * 1000),
-                  }),
-                })
-              }
-            />
-          }
-        />
-      ) : null}
-
       <SettingsListItem
-        title={
-          config.mode === "prewarmed"
-            ? "Background HTTP timeout"
-            : "Fail-open HTTP timeout"
-        }
+        title={isAsyncPrewarmed ? "Background HTTP timeout" : "Fail-open HTTP timeout"}
         description={
-          config.mode === "prewarmed"
-            ? "Maximum seconds a background recall request is allowed to finish for large memory banks (3–60)."
-            : "Maximum seconds to wait before proceeding without memory if Hindsight is slow or offline (3–60)."
+          isAsyncPrewarmed
+            ? "Maximum seconds a background recall request is allowed to finish for large memory banks (3–120)."
+            : "Maximum seconds to wait before proceeding without memory if Hindsight is slow or offline (3–120)."
         }
         control={
           <NumberUnitInput
@@ -830,13 +1296,13 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
             ariaLabel="HTTP timeout in seconds"
             step="1"
             min={3}
-            max={60}
+            max={120}
             disabled={busy}
             onChange={setTimeoutSec}
             onCommit={() =>
               commitNumberField(timeoutSec, {
                 min: 3,
-                max: 60,
+                max: 120,
                 label: "HTTP timeout",
                 currentRaw: formatSecondsField(config.timeoutMs),
                 reset: setTimeoutSec,
@@ -947,48 +1413,33 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
         }
       />
 
-      <SettingsListItem
-        title="Cross-turn dedupe window"
-        description="Skip memories already injected in recent turns of the same thread (0 = off, up to 20)."
-        control={
-          <NumberUnitInput
-            value={dedupeTurns}
-            unit="turns"
-            ariaLabel="Cross-turn dedupe window in turns"
-            step="1"
-            min={0}
-            max={20}
-            disabled={busy}
-            onChange={setDedupeTurns}
-            onCommit={() =>
-              commitNumberField(dedupeTurns, {
-                min: 0,
-                max: 20,
-                integer: true,
-                label: "Cross-turn dedupe window",
-                currentRaw: String(config.dedupeWindowTurns),
-                reset: setDedupeTurns,
-                apply: (val) => ({
-                  ...config,
-                  dedupeWindowTurns: val ?? 0,
-                }),
-              })
-            }
-          />
-        }
-      />
-
-      {config.mode === "prewarmed" ? (
+      {!isFirstTurnOnly ? (
         <SettingsListItem
-          title="Inject mid-turn while running (steer)"
-          description="Experimental: if background recall finishes while a turn is active, send an agent-only steer instead of waiting for the next turn. Off by default because some providers interrupt the active response on steer."
+          title="Cross-turn dedupe window"
+          description="Skip memories already injected in recent turns of the same thread (0 = off, up to 20)."
           control={
-            <Switch
-              aria-label="Inject mid-turn while running (steer)"
-              checked={config.injectMidTurnSteer}
+            <NumberUnitInput
+              value={dedupeTurns}
+              unit="turns"
+              ariaLabel="Cross-turn dedupe window in turns"
+              step="1"
+              min={0}
+              max={20}
               disabled={busy}
-              onCheckedChange={(checked) =>
-                void onSave({ ...config, injectMidTurnSteer: checked })
+              onChange={setDedupeTurns}
+              onCommit={() =>
+                commitNumberField(dedupeTurns, {
+                  min: 0,
+                  max: 20,
+                  integer: true,
+                  label: "Cross-turn dedupe window",
+                  currentRaw: String(config.dedupeWindowTurns),
+                  reset: setDedupeTurns,
+                  apply: (val) => ({
+                    ...config,
+                    dedupeWindowTurns: val ?? 0,
+                  }),
+                })
               }
             />
           }
@@ -1152,10 +1603,20 @@ function AutoRetainSettingsCard({ config, busy, onSave }: AutoRetainCardProps) {
         control={
           <Switch
             aria-label="Include tool call summaries"
-            checked={config.includeToolCalls}
+            checked={config.toolCalls.enabled}
             disabled={busy}
             onCheckedChange={(checked) =>
-              void onSave({ ...config, includeToolCalls: checked })
+              void onSave({
+                ...config,
+                toolCalls: checked
+                  ? {
+                      enabled: true,
+                      maxArgChars: config.toolCalls.enabled
+                        ? config.toolCalls.maxArgChars
+                        : 180,
+                    }
+                  : { enabled: false },
+              })
             }
           />
         }
@@ -1443,7 +1904,9 @@ export function HindsightSettingsSection() {
             ? result.servers.find((s) => s.id === serverId)
             : result.servers.find((s) => s.connection.status === "error");
           toast.error(
-            errored?.connection.error ?? "Failed to fetch banks from Hindsight",
+            errored?.connection.status === "error"
+              ? errored.connection.error
+              : "Failed to fetch banks from Hindsight",
           );
         }
         await loadState();
@@ -1479,8 +1942,9 @@ export function HindsightSettingsSection() {
           );
         } else {
           toast.error(
-            res.server.connection.error ??
-              `Saved "${res.server.name}", but could not reach the server`,
+            res.server.connection.status === "error"
+              ? res.server.connection.error
+              : `Saved "${res.server.name}", but could not reach the server`,
           );
         }
       } catch (cause) {
@@ -1513,7 +1977,9 @@ export function HindsightSettingsSection() {
         setEditingServerId(null);
         if (res.fetchOk === false) {
           toast.error(
-            res.server.connection.error ?? `Saved "${res.server.name}", but fetch failed`,
+            res.server.connection.status === "error"
+              ? res.server.connection.error
+              : `Saved "${res.server.name}", but fetch failed`,
           );
         } else {
           toast.success(`Updated "${res.server.name}"`);
@@ -1845,7 +2311,7 @@ export function HindsightSettingsSection() {
   const disabledProviderSet = new Set(disabledProviders);
   const enabledMentionSourceSet = new Set<MentionSourceId>(mentions.enabledSources);
 
-  const bankScopeOptions: Array<{ value: MentionBankScope; label: string }> = [
+  const bankScopeOptions: Array<{ value: MentionBankScope["kind"]; label: string }> = [
     { value: "thread", label: "Thread banks" },
     { value: "all", label: "All fetched" },
     { value: "custom", label: "Selected" },
@@ -1876,7 +2342,10 @@ export function HindsightSettingsSection() {
           <>
             {servers.map((server) => {
               const serverBanks = banksByServer.get(server.id) ?? [];
-              const checkedAt = formatCheckedAt(server.connection.checkedAt);
+              const checkedAt =
+                server.connection.status !== "unknown"
+                  ? formatCheckedAt(server.connection.checkedAt)
+                  : null;
               const isFetchingThis =
                 fetchingServerId === "all" || fetchingServerId === server.id;
               const isEditingThis = editingServerId === server.id;
@@ -2398,7 +2867,7 @@ export function HindsightSettingsSection() {
           control={
             <div className="flex flex-wrap items-center gap-1">
               {bankScopeOptions.map((option) => {
-                const active = mentions.bankScope === option.value;
+                const active = mentions.bankScope.kind === option.value;
                 return (
                   <Button
                     key={option.value}
@@ -2410,12 +2879,32 @@ export function HindsightSettingsSection() {
                       !active && "text-muted-foreground",
                     )}
                     disabled={savingMentions}
-                    onClick={() =>
+                    onClick={() => {
+                      if (active) return;
+                      if (option.value === "custom") {
+                        const seed =
+                          defaults.defaultRecallBanks.length > 0
+                            ? defaults.defaultRecallBanks
+                            : enabledBanks[0]
+                              ? [enabledBanks[0].bankRef]
+                              : [];
+                        if (seed.length === 0) {
+                          toast.error(
+                            "Fetch or enable at least one bank before selecting custom @ mention banks.",
+                          );
+                          return;
+                        }
+                        void handleSaveMentions({
+                          ...mentions,
+                          bankScope: { kind: "custom", banks: seed },
+                        });
+                        return;
+                      }
                       void handleSaveMentions({
                         ...mentions,
-                        bankScope: option.value,
-                      })
-                    }
+                        bankScope: { kind: option.value },
+                      });
+                    }}
                   >
                     {option.label}
                   </Button>
@@ -2425,22 +2914,25 @@ export function HindsightSettingsSection() {
           }
         />
 
-        {mentions.bankScope === "custom" ? (
+        {mentions.bankScope.kind === "custom" ? (
           <SettingsListItem
             title="Selected @ mention banks"
             description="Only these banks will be searched when mentioning Hindsight items."
             control={
               <BankMultiSelect
                 label="Mention banks"
-                selected={mentions.customBanks}
+                selected={mentions.bankScope.banks}
                 banks={enabledBanks}
                 servers={servers}
                 defaultServerId={defaults.defaultServerId}
                 busy={savingMentions}
-                onChange={(customBanks) =>
+                onChange={(banks) =>
                   void handleSaveMentions({
                     ...mentions,
-                    customBanks,
+                    bankScope:
+                      banks.length > 0
+                        ? { kind: "custom", banks }
+                        : { kind: "thread" },
                   })
                 }
                 onRefreshBanks={hasServers ? () => handleFetchBanks() : undefined}

@@ -40,12 +40,14 @@ describe("core/routing & BankRef helpers", () => {
       autoRetain: true,
       recallBanks: ["cloud/personal"],
       retainBanks: ["cloud/personal"],
+      firstTurnWait: true,
       overridden: {
         enabled: false,
         autoRecall: false,
         autoRetain: false,
         recallBanks: false,
         retainBanks: false,
+        firstTurnWait: false,
       },
       hasAnyOverride: false,
     });

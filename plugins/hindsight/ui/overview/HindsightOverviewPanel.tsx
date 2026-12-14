@@ -553,12 +553,19 @@ export function HindsightOverviewPanel(_props: PluginNavPanelProps) {
           ) : (
             <div className="divide-y divide-border/60">
               {outboxItems.map((item) => {
-                const meta = outboxStatusMeta(item.status);
+                const { delivery } = item;
+                const meta = outboxStatusMeta(delivery.status);
                 const expanded = Boolean(expandedOutboxIds[item.id]);
                 const canRetry =
-                  item.status === "failed" ||
-                  item.status === "retrying" ||
-                  item.status === "blocked";
+                  delivery.status === "failed" ||
+                  delivery.status === "retrying" ||
+                  delivery.status === "blocked";
+                const deliveryError =
+                  delivery.status === "failed" ||
+                  delivery.status === "retrying" ||
+                  delivery.status === "blocked"
+                    ? delivery.lastError
+                    : null;
                 return (
                   <div key={item.id} className="px-4 py-3">
                     <div className="flex flex-wrap items-start justify-between gap-2">
@@ -603,15 +610,15 @@ export function HindsightOverviewPanel(_props: PluginNavPanelProps) {
 
                         <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
                           <span>
-                            {item.status === "sent" && item.sentAt
-                              ? `Sent ${formatRelativeTime(item.sentAt)}`
+                            {delivery.status === "sent"
+                              ? `Sent ${formatRelativeTime(delivery.sentAt)}`
                               : `Queued ${formatRelativeTime(item.createdAt)}`}
                           </span>
                           <span>
-                            · attempts {item.attempts}/{item.maxAttempts}
+                            · attempts {delivery.attempts}/{delivery.maxAttempts}
                           </span>
-                          {item.status === "retrying" && item.nextRetryAt ? (
-                            <span>· retry {formatRelativeTime(item.nextRetryAt)}</span>
+                          {delivery.status === "retrying" ? (
+                            <span>· retry {formatRelativeTime(delivery.nextRetryAt)}</span>
                           ) : null}
                           {item.tags.slice(0, 5).map((tag) => (
                             <span
@@ -626,9 +633,9 @@ export function HindsightOverviewPanel(_props: PluginNavPanelProps) {
                           ) : null}
                         </div>
 
-                        {item.lastError ? (
+                        {deliveryError ? (
                           <div className="rounded border border-destructive/30 bg-destructive/5 px-2 py-1 text-[11px] text-destructive">
-                            {item.lastError}
+                            {deliveryError}
                           </div>
                         ) : null}
                       </div>
@@ -678,8 +685,8 @@ export function HindsightOverviewPanel(_props: PluginNavPanelProps) {
                       <div className="mt-2.5 space-y-2 rounded-md border border-border/60 bg-muted/25 p-2.5 text-[11px]">
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-muted-foreground">
                           <span>op: {item.operationId}</span>
-                          {item.remoteOperationId ? (
-                            <span>remote: {item.remoteOperationId}</span>
+                          {delivery.status === "sent" && delivery.remoteOperationId ? (
+                            <span>remote: {delivery.remoteOperationId}</span>
                           ) : null}
                           <span>turn: {item.turnKey}</span>
                         </div>

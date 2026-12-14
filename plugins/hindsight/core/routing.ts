@@ -1,6 +1,7 @@
 import type { JsonValue } from "@get-bb/plugin-sdk";
 import {
   normalizeBankRefs,
+  resolveEffectiveFirstTurnWait,
   type GlobalDefaults,
   type ResolvedThreadConfig,
   type ThreadHindsightOverrides,
@@ -10,11 +11,7 @@ import {
 /**
  * Bank & Policy Router.
  *
- * Phase 1 merges global defaults with per-thread `thread.pluginMetadata`
- * overrides. Later phases plug project-level rules, provider exclusions (e.g.
- * skipping a provider whose native Hindsight integration is active), and remote
- * `.hindsight/config.toml` lookup directly into this module without changing
- * any surface callers.
+ * Merges global defaults with per-thread `thread.pluginMetadata` overrides.
  */
 
 export const THREAD_METADATA_KEYS = [
@@ -23,6 +20,7 @@ export const THREAD_METADATA_KEYS = [
   "autoRetain",
   "recallBanks",
   "retainBanks",
+  "firstTurnWait",
 ] as const;
 
 function parseStringArray(value: unknown): string[] | undefined {
@@ -45,6 +43,7 @@ export function parseThreadOverrides(raw: unknown): ThreadHindsightOverrides {
   if (typeof record.enabled === "boolean") out.enabled = record.enabled;
   if (typeof record.autoRecall === "boolean") out.autoRecall = record.autoRecall;
   if (typeof record.autoRetain === "boolean") out.autoRetain = record.autoRetain;
+  if (typeof record.firstTurnWait === "boolean") out.firstTurnWait = record.firstTurnWait;
 
   const recallBanks = parseStringArray(record.recallBanks);
   if (recallBanks !== undefined) out.recallBanks = recallBanks;
@@ -100,6 +99,10 @@ export function buildMetadataUpdate(
 export function resolveThreadConfig(
   defaults: GlobalDefaults,
   overrides: ThreadHindsightOverrides,
+  context?: {
+    isChildThread?: boolean;
+    applyFirstTurnWaitToChildThreads?: boolean;
+  },
 ): ResolvedThreadConfig {
   const enabled = overrides.enabled ?? true;
   const autoRecall = overrides.autoRecall ?? defaults.autoRecall;
@@ -113,6 +116,16 @@ export function resolveThreadConfig(
     overrides.retainBanks ?? defaults.defaultRetainBanks,
     fallbackServer,
   );
+  const firstTurnWait = resolveEffectiveFirstTurnWait(
+    {
+      applyFirstTurnWaitToChildThreads:
+        context?.applyFirstTurnWaitToChildThreads ?? true,
+    },
+    {
+      isChildThread: context?.isChildThread ?? false,
+      override: overrides.firstTurnWait,
+    },
+  );
 
   const overridden = {
     enabled: overrides.enabled !== undefined,
@@ -120,6 +133,7 @@ export function resolveThreadConfig(
     autoRetain: overrides.autoRetain !== undefined,
     recallBanks: overrides.recallBanks !== undefined,
     retainBanks: overrides.retainBanks !== undefined,
+    firstTurnWait: overrides.firstTurnWait !== undefined,
   };
 
   const hasAnyOverride =
@@ -127,7 +141,8 @@ export function resolveThreadConfig(
     overridden.autoRecall ||
     overridden.autoRetain ||
     overridden.recallBanks ||
-    overridden.retainBanks;
+    overridden.retainBanks ||
+    overridden.firstTurnWait;
 
   return {
     enabled,
@@ -135,6 +150,7 @@ export function resolveThreadConfig(
     autoRetain,
     recallBanks,
     retainBanks,
+    firstTurnWait,
     overridden,
     hasAnyOverride,
   };

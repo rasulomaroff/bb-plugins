@@ -444,8 +444,8 @@ export function registerAutoRetainSurface(
     }
 
     const extracted = extractTurnFromEvents(events, {
-      includeToolCalls: retainConfig.includeToolCalls,
-      maxToolArgChars: retainConfig.maxToolArgChars,
+      includeToolCalls: retainConfig.toolCalls.enabled,
+      maxToolArgChars: retainConfig.toolCalls.enabled ? retainConfig.toolCalls.maxArgChars : 180,
       maxContentChars: retainConfig.maxContentChars,
       fallbackAssistantText: opts?.fallbackAssistantText,
     });
@@ -604,8 +604,8 @@ export function registerAutoRetainSurface(
     }
 
     const full = extractFullThreadTranscript(events, {
-      includeToolCalls: retainConfig.includeToolCalls,
-      maxToolArgChars: retainConfig.maxToolArgChars,
+      includeToolCalls: retainConfig.toolCalls.enabled,
+      maxToolArgChars: retainConfig.toolCalls.enabled ? retainConfig.toolCalls.maxArgChars : 180,
       maxContentChars: retainConfig.maxContentChars,
     });
     if (!full) {
@@ -821,7 +821,7 @@ export function registerAutoRetainSurface(
       if (signal.aborted || disposed) return;
       const msg = err instanceof Error ? err.message : String(err);
       const permanent = isPermanentHttpError(err);
-      const nextRetryAt = permanent ? null : computeNextRetryIso(item.attempts + 1);
+      const nextRetryAt = permanent ? null : computeNextRetryIso(item.delivery.attempts + 1);
       store.markRetainFailure(item.id, {
         error: msg,
         permanent,
@@ -833,7 +833,7 @@ export function registerAutoRetainSurface(
         threadId: item.threadId,
       });
       bb.log.warn(
-        `Hindsight auto-retain delivery failed for ${item.bankRef} (attempt ${item.attempts + 1}/${item.maxAttempts}): ${msg}`,
+        `Hindsight auto-retain delivery failed for ${item.bankRef} (attempt ${item.delivery.attempts + 1}/${item.delivery.maxAttempts}): ${msg}`,
       );
     } finally {
       inFlightThreadBankPairs.delete(pairKey);

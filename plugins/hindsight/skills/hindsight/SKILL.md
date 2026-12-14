@@ -21,3 +21,10 @@ When Hindsight is active on a BB thread, you have native tools backed by the use
 - **Never retain secrets:** do not pass API keys, passwords, bearer tokens, private keys, or raw `.env` contents to `hindsight_retain`.
 - **Keep bank routing clean:** omit `bank` unless the user explicitly asks to query or write a specific bank outside the thread's configured selection. When multiple Hindsight servers are configured, pass `serverId/bankId` (e.g. `local/work`) to disambiguate banks with the same ID across servers.
 - **Respect thread state:** if a user turned Hindsight off for the thread, do not force writes with an explicit `bank` override unless asked.
+
+## Spawning child threads with custom Turn-1 wait
+
+Child threads inherit Settings' **"Apply Turn-1 wait to child threads"** default (enabled by default). To explicitly enable or disable Turn-1 recall waiting for the next child thread you spawn:
+
+- **Programmatic (`threads.create`):** pass `pluginMetadata: { hindsight: { firstTurnWait: false } }` (or `true`).
+- **Before `bb thread spawn --parent-self`:** stage a one-shot override for your next child thread via the plugin RPC `stageChildThreadOverrides` with `{ parentThreadId: "<currentThreadId>", patch: { firstTurnWait: false } }` (or `true`). It is claimed atomically by the spawned child thread.

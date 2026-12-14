@@ -213,6 +213,46 @@ export const rpcContract = defineRpcContract({
     output: newThreadConfigResponseSchema,
   },
 
+  /**
+   * Stage Hindsight overrides (e.g. `firstTurnWait: false`) for the next child thread
+   * spawned under `parentThreadId` (claimed atomically on child creation / Turn 1).
+   */
+  stageChildThreadOverrides: {
+    input: z
+      .object({
+        parentThreadId: z.string().min(1),
+        patch: threadOverridesPatchSchema,
+      })
+      .strict(),
+    output: z.object({
+      parentThreadId: z.string(),
+      overrides: z.object({
+        enabled: z.boolean().optional(),
+        autoRecall: z.boolean().optional(),
+        autoRetain: z.boolean().optional(),
+        recallBanks: z.array(z.string()).optional(),
+        retainBanks: z.array(z.string()).optional(),
+        firstTurnWait: z.boolean().optional(),
+      }),
+    }),
+  },
+
+  /** Read any staged Hindsight overrides queued for the next child thread of `parentThreadId`. */
+  getChildThreadOverrides: {
+    input: z.object({ parentThreadId: z.string().min(1) }).strict(),
+    output: z.object({
+      parentThreadId: z.string(),
+      overrides: z.object({
+        enabled: z.boolean().optional(),
+        autoRecall: z.boolean().optional(),
+        autoRetain: z.boolean().optional(),
+        recallBanks: z.array(z.string()).optional(),
+        retainBanks: z.array(z.string()).optional(),
+        firstTurnWait: z.boolean().optional(),
+      }),
+    }),
+  },
+
   /** Persist Phase 3 auto-recall & auto-reflect pipeline settings. */
   setAutoRecallConfig: {
     input: autoRecallConfigSchema.strict(),

@@ -10,9 +10,19 @@ import {
 } from "../core/recall-pipeline.js";
 import { parseThreadOverrides, resolveThreadConfig } from "../core/routing.js";
 import type { ServerRegistry } from "../core/servers.js";
-import type { HindsightStore, StoredRecallJob } from "../core/store.js";
+import {
+  formatRecallSlotKey,
+  type HindsightStore,
+  type RecallSlot,
+  type RunningRecallJob,
+  type StoredRecallJob,
+} from "../core/store.js";
 import {
   REALTIME_CHANNELS,
+  resolveTurnRecallPlan,
+  shouldPrewarmSubsequentTurns,
+  type AutoRecallConfig,
+  type AutoRecallMode,
   type GlobalDefaults,
   type HindsightBudget,
   type RecallLogEntry,
@@ -83,15 +93,42 @@ function hashPromptText(text: string): string {
   return createHash("sha256").update(text).digest("hex").slice(0, 24);
 }
 
-function parseStoredResult(resultJson: string | null): RecallPipelineOutput | null {
-  if (!resultJson) return null;
-  try {
-    const parsed = JSON.parse(resultJson) as RecallPipelineOutput;
-    if (!parsed || typeof parsed !== "object") return null;
-    if (!Array.isArray(parsed.banks) || !Array.isArray(parsed.items)) return null;
-    return parsed;
-  } catch {
-    return null;
+function scheduleAllowsMidTurnSteer(config: AutoRecallConfig): boolean {
+  if (config.schedule.kind === "first-turn-only") {
+    return (
+      config.schedule.firstTurn.strategy === "recall" &&
+      config.schedule.firstTurn.lateDelivery === "mid-turn-steer"
+    );
+  }
+  return (
+    config.schedule.subsequentTurns.strategy === "prewarmed" &&
+    config.schedule.subsequentTurns.lateDelivery === "mid-turn-steer"
+  );
+}
+
+function maxConfiguredWaitCapMs(config: AutoRecallConfig): number {
+  if (config.schedule.kind === "first-turn-only") {
+    return config.schedule.firstTurn.waitCapMs;
+  }
+  if (config.schedule.firstTurn.mode === "custom") {
+    return config.schedule.firstTurn.waitCapMs;
+  }
+  return config.schedule.subsequentTurns.strategy === "prewarmed"
+    ? config.schedule.subsequentTurns.joinTimeoutMs
+    : config.timeoutMs;
+}
+
+function logModeForConfig(config: AutoRecallConfig): AutoRecallMode {
+  if (config.schedule.kind === "first-turn-only") {
+    return config.schedule.firstTurn.strategy === "reflect" ? "reflect" : "recall";
+  }
+  switch (config.schedule.subsequentTurns.strategy) {
+    case "prewarmed":
+      return "prewarmed";
+    case "sync-reflect":
+      return "reflect";
+    case "sync-recall":
+      return "recall";
   }
 }
 
@@ -138,7 +175,13 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
   // All durable state (queued jobs, ready cached results, generations) lives in SQLite `recall_jobs`.
   const inFlightHandles = new Map<string, InFlightHandle>();
 
-  const threadSlotKey = (threadId: string) => `thread:${threadId}`;
+  const threadSlot = (threadId: string): RecallSlot => ({ kind: "thread", threadId });
+  const queuedSlot = (threadId: string, queuedMessageId: string): RecallSlot => ({
+    kind: "queued-message",
+    threadId,
+    queuedMessageId,
+  });
+  const threadSlotKey = (threadId: string) => formatRecallSlotKey(threadSlot(threadId));
   const queuedSlotKey = (queuedMessageId: string) => `qmsg:${queuedMessageId}`;
 
   function markQueuedCompleted(id: string): void {
@@ -234,9 +277,11 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     threadId: string;
     projectId: string | null;
     providerId: string | null;
+    parentThreadId?: string | null;
     pluginMetadata?: unknown;
   }) {
     const defaults = await buildDefaults();
+    const autoRecallConfig = store.getAutoRecallConfig();
     let rawPluginMeta = args.pluginMetadata;
     if (rawPluginMeta === undefined) {
       try {
@@ -250,7 +295,9 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
 
     let overrides = parseThreadOverrides(rawPluginMeta);
     if (Object.keys(overrides).length === 0) {
-      const pending = store.getPendingNewThreadOverrides(args.projectId);
+      const pending = args.parentThreadId
+        ? store.getPendingChildThreadOverrides(args.parentThreadId)
+        : store.getPendingNewThreadOverrides(args.projectId);
       if (Object.keys(pending).length > 0) {
         overrides = parseThreadOverrides(pending);
       }
@@ -262,11 +309,15 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       disabledProviders.includes(args.providerId) &&
       overrides.enabled !== true;
 
-    const resolved = resolveThreadConfig(defaults, overrides);
+    const isChildThread = Boolean(args.parentThreadId);
+    const resolved = resolveThreadConfig(defaults, overrides, {
+      isChildThread,
+      applyFirstTurnWaitToChildThreads: autoRecallConfig.applyFirstTurnWaitToChildThreads,
+    });
     const effectiveEnabled = resolved.enabled && !providerExcluded;
     const oneShotRecall =
       store.hasOneShotRecall(args.threadId) ||
-      store.claimPendingNewThreadOneShotRecall(args.projectId, args.threadId);
+      (!isChildThread && store.claimPendingNewThreadOneShotRecall(args.projectId, args.threadId));
     const targets =
       effectiveEnabled && (resolved.autoRecall || oneShotRecall)
         ? resolveActiveRecallTargets(resolved.recallBanks)
@@ -276,15 +327,15 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         ...resolved,
         enabled: effectiveEnabled,
       },
+      overrides,
+      isChildThread,
       oneShotRecall,
       targets,
     };
   }
 
   function enqueueDurableRecallJob(args: {
-    slotKey: string;
-    threadId: string;
-    queuedMessageId: string | null;
+    slot: RecallSlot;
     excludeThreadIds: readonly string[];
     query: string;
     visibleText: string;
@@ -294,8 +345,12 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     storeInThreadSlot: boolean;
     forceRequeue?: boolean;
   }): { job: StoredRecallJob; enqueued: boolean } {
+    const slotKey = formatRecallSlotKey(args.slot);
+    const threadId = args.slot.threadId;
+    const queuedMessageId =
+      args.slot.kind === "queued-message" ? args.slot.queuedMessageId : null;
     const contentHash = hashPromptText(args.visibleText || args.query);
-    const existing = store.getRecallJob(args.slotKey);
+    const existing = store.getRecallJob(slotKey);
     const nowIso = new Date().toISOString();
 
     if (
@@ -318,8 +373,8 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     let logId: number | null = null;
     try {
       const created = store.appendRecallLog({
-        threadId: args.threadId,
-        queuedMessageId: args.queuedMessageId,
+        threadId,
+        queuedMessageId,
         mode: "prewarmed",
         budget: config.budget,
         query: args.query,
@@ -336,16 +391,14 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       });
       logId = created.id;
       bb.realtime.publish(REALTIME_CHANNELS.RECALL_LOG_UPDATED, {
-        threadId: args.threadId,
+        threadId,
       });
     } catch {
       logId = null;
     }
 
     const { job, enqueued, supersededLogId } = store.upsertRecallJob({
-      slotKey: args.slotKey,
-      threadId: args.threadId,
-      queuedMessageId: args.queuedMessageId,
+      slot: args.slot,
       banksKey: args.banksKey,
       contentHash,
       query: args.query,
@@ -358,11 +411,11 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     });
 
     if (supersededLogId !== null) {
-      markLogStatus(supersededLogId, args.threadId, { status: "superseded" });
+      markLogStatus(supersededLogId, threadId, { status: "superseded" });
     }
 
     // If an older in-flight handle for this slot had an inline waiter, release it cleanly.
-    const oldHandle = inFlightHandles.get(args.slotKey);
+    const oldHandle = inFlightHandles.get(slotKey);
     if (oldHandle && oldHandle.generation !== job.generation && oldHandle.inlineJoinResolver) {
       const resolve = oldHandle.inlineJoinResolver;
       oldHandle.inlineJoinResolver = null;
@@ -375,7 +428,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     return { job, enqueued };
   }
 
-  function runJob(job: StoredRecallJob): void {
+  function runJob(job: RunningRecallJob): void {
     const handle: InFlightHandle = {
       slotKey: job.slotKey,
       generation: job.generation,
@@ -413,7 +466,11 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           job.threadId,
           config.dedupeWindowTurns,
         );
-        const httpTimeoutMs = Math.max(config.timeoutMs, 35_000);
+        const httpTimeoutMs = Math.max(
+          config.timeoutMs,
+          maxConfiguredWaitCapMs(config),
+          35_000,
+        );
 
         const result = await runRecallPipeline({
           query: job.query,
@@ -464,7 +521,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         if (
           result.formattedText &&
           liveJob.allowMidTurnSteer &&
-          liveConfig.injectMidTurnSteer
+          scheduleAllowsMidTurnSteer(liveConfig)
         ) {
           try {
             const liveThread = await bb.sdk.threads.get({ threadId: job.threadId });
@@ -521,17 +578,26 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           return;
         }
 
+        // If this job wasn't allowed to persist to the thread slot (e.g. `first-turn-only`
+        // with `lateDelivery: "drop"` that overflowed `waitCapMs`), don't leave a dead
+        // `prewarmed` cache entry that Turn 2+ will never consume.
+        const shouldPersistReady =
+          Boolean(result.formattedText) &&
+          (postJob.slot.kind === "queued-message" || postJob.storeInThreadSlot);
+
         const nextStatus: RecallLogEntry["status"] = steeredMidTurn
           ? "steered"
-          : result.formattedText
+          : shouldPersistReady
             ? "prewarmed"
-            : result.status === "error"
-              ? "error"
-              : "empty";
+            : result.formattedText
+              ? "expired"
+              : result.status === "error"
+                ? "error"
+                : "empty";
 
         if (steeredMidTurn) {
           store.completeRecallJob(job.slotKey, job.generation, { status: "consumed" });
-        } else if (result.formattedText) {
+        } else if (shouldPersistReady && result.formattedText) {
           const targetSlot = postJob.storeInThreadSlot
             ? threadSlotKey(job.threadId)
             : job.slotKey;
@@ -540,7 +606,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
             job.generation,
             {
               status: "ready",
-              resultJson: JSON.stringify(result),
+              result,
               ttlMs: PREWARM_TTL_MS,
               targetSlotKey: targetSlot,
               logId: job.logId,
@@ -549,10 +615,12 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           if (supersededTargetLogId !== null) {
             markLogStatus(supersededTargetLogId, job.threadId, { status: "superseded" });
           }
+        } else if (result.formattedText) {
+          store.completeRecallJob(job.slotKey, job.generation, { status: "consumed" });
         } else {
           store.completeRecallJob(job.slotKey, job.generation, {
             status: "failed",
-            error: result.error,
+            error: result.error ?? "No memories matched recall criteria",
           });
         }
 
@@ -666,7 +734,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     if (visibleText.length < MIN_RECALL_TEXT_CHARS) return;
 
     const config = store.getAutoRecallConfig();
-    if (config.mode !== "prewarmed") return;
+    if (!shouldPrewarmSubsequentTurns(config)) return;
 
     try {
       const thread = await bb.sdk.threads.get({ threadId: entry.threadId });
@@ -674,6 +742,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         threadId: entry.threadId,
         projectId: thread.projectId ?? null,
         providerId: thread.providerId ?? null,
+        parentThreadId: thread.parentThreadId ?? null,
       });
       if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
         return;
@@ -683,9 +752,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       const previousPrompt = lastVisiblePromptByThread.get(entry.threadId) ?? null;
       const query = enrichRecallQuery(visibleText, previousPrompt);
       enqueueDurableRecallJob({
-        slotKey: queuedSlotKey(entry.id),
-        threadId: entry.threadId,
-        queuedMessageId: entry.id,
+        slot: queuedSlot(entry.threadId, entry.id),
         excludeThreadIds: resolveExcludeThreadIds(thread),
         query,
         visibleText,
@@ -723,11 +790,13 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       }
 
       const thread = await bb.sdk.threads.get({ threadId: entry.threadId });
-      const { resolved, oneShotRecall, targets } = await resolveEligibilityForThread({
-        threadId: entry.threadId,
-        projectId: thread.projectId ?? null,
-        providerId: thread.providerId ?? null,
-      });
+      const { resolved, overrides, isChildThread, oneShotRecall, targets } =
+        await resolveEligibilityForThread({
+          threadId: entry.threadId,
+          projectId: thread.projectId ?? null,
+          providerId: thread.providerId ?? null,
+          parentThreadId: thread.parentThreadId ?? null,
+        });
 
       const consumedOneShot = oneShotRecall && store.consumeOneShotRecall(entry.threadId);
       if (consumedOneShot) {
@@ -741,6 +810,16 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       }
 
       const config = store.getAutoRecallConfig();
+      const plan = resolveTurnRecallPlan(config, {
+        isFirstTurn: thread.status === "pending",
+        isChildThread,
+        firstTurnWaitOverride: overrides.firstTurnWait,
+        oneShotRecall: consumedOneShot,
+      });
+      if (plan.kind === "skip") {
+        return;
+      }
+
       const servers = registry.listServerSummaries();
       const excludeThreadIds = resolveExcludeThreadIds(thread);
       const previousPrompt = lastVisiblePromptByThread.get(entry.threadId) ?? null;
@@ -756,17 +835,16 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       let warmLatencyMs: number | null = null;
       let existingLogId: number | null = null;
 
-      if (!consumedOneShot && config.mode === "prewarmed") {
+      if (plan.kind === "prewarmed") {
         // Case A: Atomic SQLite claim — check this exact queued message's durable cache first,
         // then the thread's idle cache. Survives reloads and makes stealing impossible!
         const claimed =
           store.claimReadyRecallJob(msgSlot, banksKey) ??
           store.claimReadyRecallJob(thrSlot, banksKey);
-        const claimedResult = claimed ? parseStoredResult(claimed.resultJson) : null;
-        if (claimed && claimedResult) {
-          result = claimedResult;
+        if (claimed) {
+          result = claimed.result;
           attachLatencyMs = 1;
-          warmLatencyMs = claimedResult.latencyMs;
+          warmLatencyMs = claimed.result.latencyMs;
           existingLogId = claimed.logId;
         } else {
           // Case B: Join this exact queued message's active job (preferred), or the thread's
@@ -794,16 +872,14 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
             kickWorker();
           } else {
             activeJob = enqueueDurableRecallJob({
-              slotKey: thrSlot,
-              threadId: entry.threadId,
-              queuedMessageId: entry.id,
+              slot: threadSlot(entry.threadId),
               excludeThreadIds,
               query,
               visibleText,
               banksKey,
               bankRefs,
-              allowMidTurnSteer: true,
-              storeInThreadSlot: true,
+              allowMidTurnSteer: plan.lateDelivery === "mid-turn-steer",
+              storeInThreadSlot: plan.storeInThreadSlotOnOverflow,
               forceRequeue: true,
             }).job;
           }
@@ -814,20 +890,17 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
             (activeJob.slotKey !== thrSlot
               ? store.claimReadyRecallJob(thrSlot, banksKey)
               : null);
-          const postKickResult = postKickReady
-            ? parseStoredResult(postKickReady.resultJson)
-            : null;
-          if (postKickReady && postKickResult) {
-            result = postKickResult;
+          if (postKickReady) {
+            result = postKickReady.result;
             attachLatencyMs = 1;
-            warmLatencyMs = postKickResult.latencyMs;
+            warmLatencyMs = postKickReady.result.latencyMs;
             existingLogId = postKickReady.logId;
           } else {
             const joinStartedAt = Date.now();
             const raced = await joinInFlightJob(
               activeJob.slotKey,
               activeJob.generation,
-              config.joinTimeoutMs,
+              plan.waitCapMs,
             );
             const waitedMs = Math.max(0, Date.now() - joinStartedAt);
 
@@ -856,11 +929,10 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
               const lateClaim =
                 store.claimReadyRecallJob(activeJob.slotKey, banksKey) ??
                 store.claimReadyRecallJob(thrSlot, banksKey);
-              const lateResult = lateClaim ? parseStoredResult(lateClaim.resultJson) : null;
-              if (lateClaim && lateResult) {
-                result = lateResult;
+              if (lateClaim) {
+                result = lateClaim.result;
                 attachLatencyMs = waitedMs;
-                warmLatencyMs = lateResult.latencyMs;
+                warmLatencyMs = lateClaim.result.latencyMs;
                 existingLogId = lateClaim.logId;
               } else {
                 return;
@@ -869,12 +941,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           }
         }
       } else {
-        // Sync Recall, Sync Auto-Reflect, or One-Shot "Recall this turn".
-        const effectiveMode = consumedOneShot
-          ? config.mode === "reflect"
-            ? "reflect"
-            : "recall"
-          : config.mode;
+        // Sync Recall, Sync Auto-Reflect, First-turn Reflect, or One-Shot "Recall this turn".
         const recentMemoryIds = store.getRecentInjectedMemoryIds(
           entry.threadId,
           config.dedupeWindowTurns,
@@ -886,9 +953,10 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           config,
           threadId: entry.threadId,
           excludeThreadIds,
-          effectiveMode,
+          effectiveMode: plan.kind === "sync-reflect" ? "reflect" : "recall",
+          fallbackToRecall: plan.kind === "sync-reflect" ? plan.fallbackToRecall : undefined,
           recentMemoryIds,
-          httpTimeoutMs: config.timeoutMs,
+          httpTimeoutMs: plan.waitCapMs,
         });
       }
 
@@ -964,7 +1032,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         store.appendRecallLog({
           threadId: entry.threadId,
           queuedMessageId: entry.id,
-          mode: config.mode,
+          mode: logModeForConfig(config),
           budget: config.budget,
           query: extractVisibleUserText(entry.content).slice(0, 300),
           banks: [],
@@ -1070,17 +1138,30 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     try {
       const providerId =
         ctx.requestedExecution.providerId ?? ctx.thread.providerId ?? null;
-      const { resolved, oneShotRecall, targets } = await resolveEligibilityForThread({
-        threadId: ctx.thread.id,
-        projectId: ctx.thread.projectId ?? null,
-        providerId,
-      });
+      const { resolved, overrides, isChildThread, oneShotRecall, targets } =
+        await resolveEligibilityForThread({
+          threadId: ctx.thread.id,
+          projectId: ctx.thread.projectId ?? null,
+          providerId,
+          parentThreadId: ctx.thread.parentThreadId ?? null,
+        });
 
       if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
         return { action: "proceed" };
       }
 
       const config = store.getAutoRecallConfig();
+      const plan = resolveTurnRecallPlan(config, {
+        isFirstTurn: ctx.thread.status === "pending",
+        isChildThread,
+        firstTurnWaitOverride: overrides.firstTurnWait,
+        oneShotRecall,
+      });
+
+      if (plan.kind === "skip") {
+        return { action: "proceed" };
+      }
+
       const bankRefs = targets.map((t) => t.bankRef);
       const banksKey = bankRefs.join(",");
       const qmsgIds = ctx.queuedMessages.map((qm) => qm.id);
@@ -1093,13 +1174,9 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         return { action: "wait", reason: "Recalling Hindsight memory (this turn)…" };
       }
 
-      // Pure non-blocking async (`joinTimeoutMs === 0`) with no cached result yet:
+      // Pure non-blocking async (`waitCapMs === 0`) with no cached result yet:
       // enqueue durable job immediately and let this turn proceed with 0 ms delay!
-      if (
-        config.mode === "prewarmed" &&
-        config.joinTimeoutMs === 0 &&
-        !hasReadyPrewarm
-      ) {
+      if (plan.kind === "prewarmed" && plan.waitCapMs === 0 && !hasReadyPrewarm) {
         const prev = lastVisiblePromptByThread.get(ctx.thread.id) ?? null;
         const query = enrichRecallQuery(visibleText, prev);
         rememberLastPrompt(ctx.thread.id, visibleText);
@@ -1125,16 +1202,14 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           kickWorker();
         } else {
           enqueueDurableRecallJob({
-            slotKey: threadSlotKey(ctx.thread.id),
-            threadId: ctx.thread.id,
-            queuedMessageId: qmsgIds[0] ?? null,
+            slot: threadSlot(ctx.thread.id),
             excludeThreadIds: resolveExcludeThreadIds(ctx.thread),
             query,
             visibleText,
             banksKey,
             bankRefs,
-            allowMidTurnSteer: true,
-            storeInThreadSlot: true,
+            allowMidTurnSteer: plan.lateDelivery === "mid-turn-steer",
+            storeInThreadSlot: plan.storeInThreadSlotOnOverflow,
             forceRequeue: true,
           });
         }
@@ -1142,9 +1217,9 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       }
 
       const reason =
-        config.mode === "reflect"
+        plan.kind === "sync-reflect"
           ? "Reflecting on Hindsight memory…"
-          : config.mode === "prewarmed" && hasReadyPrewarm
+          : plan.kind === "prewarmed" && hasReadyPrewarm
             ? "Attaching pre-warmed Hindsight memory…"
             : "Recalling Hindsight memory…";
       return { action: "wait", reason };
@@ -1173,7 +1248,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
   //    unless a queued follow-up already has its own exact-prompt job pending/ready.
   bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     const config = store.getAutoRecallConfig();
-    if (config.mode !== "prewarmed") return;
+    if (!shouldPrewarmSubsequentTurns(config)) return;
 
     const lastUser = lastVisiblePromptByThread.get(thread.id) ?? "";
     const seedText = [lastUser, lastAssistantText ?? ""]
@@ -1187,6 +1262,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         threadId: thread.id,
         projectId: thread.projectId ?? null,
         providerId: thread.providerId ?? null,
+        parentThreadId: thread.parentThreadId ?? null,
       });
       if (!resolved.enabled || !resolved.autoRecall || targets.length === 0) return;
 
@@ -1209,9 +1285,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
 
       const query = enrichRecallQuery(seedText);
       enqueueDurableRecallJob({
-        slotKey: thrSlot,
-        threadId: thread.id,
-        queuedMessageId: null,
+        slot: threadSlot(thread.id),
         excludeThreadIds: resolveExcludeThreadIds(thread),
         query,
         visibleText: seedText,

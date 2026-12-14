@@ -26,9 +26,11 @@ import {
   formatBankRef,
   formatBankRefLabel,
   formatThreadSummary,
+  hasFirstTurnWaitBehavior,
   normalizeBankRefs,
   parseBankRef,
   REALTIME_CHANNELS,
+  type AutoRecallConfig,
   type GlobalDefaults,
   type HindsightBank,
   type HindsightServerSummary,
@@ -44,6 +46,9 @@ type ComposerTarget =
 interface ComposerConfigState {
   resolved: ResolvedThreadConfig;
   defaults: GlobalDefaults;
+  autoRecall: AutoRecallConfig;
+  isPendingFirstTurn: boolean;
+  isChildThread: boolean;
   servers: HindsightServerSummary[];
   banks: HindsightBank[];
   recallNextTurn: boolean;
@@ -87,12 +92,21 @@ function applyOptimisticPatch(
       patch.retainBanks === null ? [...prev.defaults.defaultRetainBanks] : [...patch.retainBanks];
     nextResolved.overridden.retainBanks = patch.retainBanks !== null;
   }
+  if (patch.firstTurnWait !== undefined) {
+    const defaultFirstTurnWait = prev.isChildThread
+      ? prev.autoRecall.applyFirstTurnWaitToChildThreads
+      : true;
+    nextResolved.firstTurnWait =
+      patch.firstTurnWait === null ? defaultFirstTurnWait : patch.firstTurnWait;
+    nextResolved.overridden.firstTurnWait = patch.firstTurnWait !== null;
+  }
   nextResolved.hasAnyOverride =
     nextResolved.overridden.enabled ||
     nextResolved.overridden.autoRecall ||
     nextResolved.overridden.autoRetain ||
     nextResolved.overridden.recallBanks ||
-    nextResolved.overridden.retainBanks;
+    nextResolved.overridden.retainBanks ||
+    nextResolved.overridden.firstTurnWait;
 
   return { ...prev, resolved: nextResolved };
 }
@@ -125,6 +139,11 @@ function useComposerHindsightConfig(target: ComposerTarget | null) {
       setData({
         resolved: next.resolved,
         defaults: next.defaults,
+        autoRecall: next.autoRecall,
+        isPendingFirstTurn:
+          "isPendingFirstTurn" in next ? Boolean(next.isPendingFirstTurn) : true,
+        isChildThread:
+          "isChildThread" in next ? Boolean(next.isChildThread) : false,
         servers: next.servers,
         banks: next.banks,
         recallNextTurn: "recallNextTurn" in next ? Boolean(next.recallNextTurn) : false,
@@ -182,6 +201,11 @@ function useComposerHindsightConfig(target: ComposerTarget | null) {
         setData({
           resolved: next.resolved,
           defaults: next.defaults,
+          autoRecall: next.autoRecall,
+          isPendingFirstTurn:
+            "isPendingFirstTurn" in next ? Boolean(next.isPendingFirstTurn) : true,
+          isChildThread:
+            "isChildThread" in next ? Boolean(next.isChildThread) : false,
           servers: next.servers,
           banks: next.banks,
           recallNextTurn: "recallNextTurn" in next ? Boolean(next.recallNextTurn) : false,
@@ -214,6 +238,11 @@ function useComposerHindsightConfig(target: ComposerTarget | null) {
       setData({
         resolved: next.resolved,
         defaults: next.defaults,
+        autoRecall: next.autoRecall,
+        isPendingFirstTurn:
+          "isPendingFirstTurn" in next ? Boolean(next.isPendingFirstTurn) : true,
+        isChildThread:
+          "isChildThread" in next ? Boolean(next.isChildThread) : false,
         servers: next.servers,
         banks: next.banks,
         recallNextTurn: "recallNextTurn" in next ? Boolean(next.recallNextTurn) : false,
@@ -1042,6 +1071,35 @@ export function HindsightComposerAction() {
                         }
                       />
                     </div>
+
+                    {data.isPendingFirstTurn &&
+                    resolved.autoRecall &&
+                    hasFirstTurnWaitBehavior(data.autoRecall) ? (
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-1.5 text-muted-foreground">
+                          <Icon name="Clock" className="size-3.5" aria-hidden />
+                          <span>First-turn wait</span>
+                          {resolved.overridden.firstTurnWait ? (
+                            <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal">
+                              custom
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <Switch
+                          aria-label="Wait for Hindsight memory on first turn"
+                          checked={resolved.firstTurnWait}
+                          disabled={!resolved.enabled}
+                          onCheckedChange={(checked) => {
+                            const inherited = data.isChildThread
+                              ? data.autoRecall.applyFirstTurnWaitToChildThreads
+                              : true;
+                            void patchOverrides({
+                              firstTurnWait: checked === inherited ? null : checked,
+                            });
+                          }}
+                        />
+                      </div>
+                    ) : null}
 
                     {/* Inline expandable bank pickers */}
                     <div className="space-y-1.5 border-t border-border/60 pt-2.5">

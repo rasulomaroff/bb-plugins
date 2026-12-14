@@ -21,7 +21,10 @@ export type {
   AutoRecallConfig,
   AutoRecallMode,
   AutoRetainConfig,
+  BankRef,
   ConnectionStatus,
+  EveryTurnFirstTurnPolicy,
+  FirstTurnOnlyPolicy,
   GlobalDefaults,
   GlobalRecallSummary,
   HindsightBank,
@@ -40,16 +43,22 @@ export type {
   RecallLogEntryStatus,
   RecallLogItem,
   RecallLogItemStatus,
+  RecallSchedule,
   ResolvedThreadConfig,
+  RetainOutboxDelivery,
   RetainOutboxItem,
   RetainOutboxStatus,
   RetainOutboxSummary,
+  RetainToolCallsPolicy,
   RetainWorkerStatus,
   SecretGuardMode,
+  ServerId,
+  SubsequentTurnsPolicy,
   ThreadConfigResponse,
   ThreadHindsightOverrides,
   ThreadOverridesPatch,
   ThreadRecallLogResponse,
+  TurnRecallPlan,
 } from "./shared/types.js";
 
 /**
@@ -188,13 +197,21 @@ export function createHindsightPlugin(options: PluginFactoryOptions = {}) {
       readSettings,
     });
 
-    // Apply staged New Thread composer overrides and staged one-shot recall onto newly created threads.
+    // Apply staged Child Thread overrides (when spawned under a parent) or New Thread
+    // composer overrides & one-shot recall onto newly created threads.
     bb.events.on("thread.created", async ({ thread }) => {
-      const claimedOneShot = store.claimPendingNewThreadOneShotRecall(
-        thread.projectId,
-        thread.id,
-      );
-      const claimed = store.claimPendingNewThreadOverrides(thread.projectId, thread.id);
+      const isChild = Boolean(thread.parentThreadId);
+      const claimedChild = isChild
+        ? store.claimPendingChildThreadOverrides(thread.parentThreadId!, thread.id)
+        : null;
+      const claimedOneShot = isChild
+        ? false
+        : store.claimPendingNewThreadOneShotRecall(thread.projectId, thread.id);
+      const claimedNew = isChild
+        ? null
+        : store.claimPendingNewThreadOverrides(thread.projectId, thread.id);
+      const claimed = claimedChild ?? claimedNew;
+
       if (claimedOneShot) {
         bb.realtime.publish(REALTIME_CHANNELS.THREAD_CONFIG_UPDATED, {
           threadId: thread.id,
@@ -209,15 +226,30 @@ export function createHindsightPlugin(options: PluginFactoryOptions = {}) {
       const { set } = buildMetadataUpdate(claimed, defaultServerId);
       if (Object.keys(set).length === 0) return;
       try {
+        // Respect any explicit metadata already passed at thread creation (e.g. `threads.create({ pluginMetadata })`).
+        const existingMeta = await bb.sdk.threads
+          .getPluginMetadata({ threadId: thread.id })
+          .catch(() => null);
+        const existingObj =
+          existingMeta && typeof existingMeta === "object" && !Array.isArray(existingMeta)
+            ? (existingMeta as Record<string, unknown>)
+            : {};
+        const mergedSet: Record<string, (typeof set)[string]> = {};
+        for (const [k, v] of Object.entries(set)) {
+          if (existingObj[k] === undefined) {
+            mergedSet[k] = v;
+          }
+        }
+        if (Object.keys(mergedSet).length === 0) return;
         await bb.sdk.threads.updatePluginMetadata({
           threadId: thread.id,
-          set,
+          set: mergedSet,
         });
         bb.realtime.publish(REALTIME_CHANNELS.THREAD_CONFIG_UPDATED, {
           threadId: thread.id,
         });
         bb.realtime.publish(REALTIME_CHANNELS.STATE_UPDATED, {
-          reason: "new-thread-overrides-applied",
+          reason: isChild ? "child-thread-overrides-applied" : "new-thread-overrides-applied",
           projectId: thread.projectId,
         });
       } catch (err) {

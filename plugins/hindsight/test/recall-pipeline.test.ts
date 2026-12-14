@@ -256,7 +256,14 @@ describe("recall-pipeline", () => {
       query: "Where does BB run?",
       targets: [reflectTarget],
       servers: [{ id: "cloud", name: "Cloud" }],
-      config: { ...DEFAULT_AUTO_RECALL_CONFIG, mode: "reflect" },
+      config: {
+        ...DEFAULT_AUTO_RECALL_CONFIG,
+        schedule: {
+          kind: "every-turn",
+          firstTurn: { mode: "inherit" },
+          subsequentTurns: { strategy: "sync-reflect" },
+        },
+      },
     });
 
     expect(reflectOut.status).toBe("injected");
@@ -294,7 +301,14 @@ describe("recall-pipeline", () => {
       query: "Where does BB run?",
       targets: [fallbackTarget],
       servers: [{ id: "cloud", name: "Cloud" }],
-      config: { ...DEFAULT_AUTO_RECALL_CONFIG, mode: "reflect" },
+      config: {
+        ...DEFAULT_AUTO_RECALL_CONFIG,
+        schedule: {
+          kind: "every-turn",
+          firstTurn: { mode: "inherit" },
+          subsequentTurns: { strategy: "sync-reflect" },
+        },
+      },
     });
 
     expect(fallbackOut.status).toBe("injected");

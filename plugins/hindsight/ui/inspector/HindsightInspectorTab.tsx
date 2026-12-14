@@ -13,6 +13,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { cn } from "@/lib/utils";
 import type { HindsightRpcContract } from "@/shared/rpc";
 import {
+  formatAutoRecallModeLabel,
   formatBankRefLabel,
   REALTIME_CHANNELS,
   type RecallLogEntry,
@@ -353,7 +354,7 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
                 {!resolved.enabled
                   ? "Paused on thread"
                   : resolved.autoRecall
-                    ? `Auto-${modeLabel(autoRecall?.mode ?? "recall")} · ${autoRecall?.budget ?? "low"}`
+                    ? `${autoRecall ? formatAutoRecallModeLabel(autoRecall) : "Auto-Recall"} · ${autoRecall?.budget ?? "low"}`
                     : "Auto-recall off"}
               </Badge>
             ) : null}
@@ -513,12 +514,21 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
         ) : (
           <div className="space-y-2.5">
             {retainEntries.map((item) => {
-              const meta = retainStatusMeta(item.status);
+              const { delivery } = item;
+              const meta = retainStatusMeta(delivery.status);
               const expanded = Boolean(expandedRetainIds[item.id]);
               const canRetry =
-                item.status === "failed" ||
-                item.status === "retrying" ||
-                item.status === "blocked";
+                delivery.status === "failed" ||
+                delivery.status === "retrying" ||
+                delivery.status === "blocked";
+              const deliveryError =
+                delivery.status === "failed" ||
+                delivery.status === "retrying" ||
+                delivery.status === "blocked"
+                  ? delivery.lastError
+                  : null;
+              const displayTime =
+                delivery.status === "sent" ? delivery.sentAt : item.createdAt;
               return (
                 <div
                   key={item.id}
@@ -552,7 +562,7 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
                           {item.updateMode}
                         </span>
                         <span className="font-mono text-[10px] text-muted-foreground">
-                          {item.contentChars.toLocaleString()} chars · {item.attempts}/{item.maxAttempts}
+                          {item.contentChars.toLocaleString()} chars · {delivery.attempts}/{delivery.maxAttempts}
                         </span>
                         {item.redactionCount > 0 ? (
                           <Badge
@@ -573,8 +583,8 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
                           </span>
                         ))}
                       </div>
-                      {item.lastError ? (
-                        <p className="text-[11px] text-destructive">{item.lastError}</p>
+                      {deliveryError ? (
+                        <p className="text-[11px] text-destructive">{deliveryError}</p>
                       ) : null}
                     </button>
 
@@ -591,7 +601,7 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
                           Retry
                         </Button>
                       ) : null}
-                      <span>{formatRelativeTime(item.sentAt ?? item.createdAt)}</span>
+                      <span>{formatRelativeTime(displayTime)}</span>
                     </div>
                   </div>
 

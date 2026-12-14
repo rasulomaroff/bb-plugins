@@ -2,7 +2,6 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import {
   autoRecallConfigSchema,
   autoRetainConfigSchema,
-  connectionStatusSchema,
   DEFAULT_AUTO_RECALL_CONFIG,
   DEFAULT_AUTO_RETAIN_CONFIG,
   DEFAULT_CONNECTION_STATUS,
@@ -12,7 +11,11 @@ import {
   mentionFilterConfigSchema,
   normalizeBankRefs,
   normalizeStringIds,
+  parseAutoRecallConfig,
+  parseAutoRetainConfig,
   parseBankRef,
+  parseConnectionStatus,
+  parseMentionFilterConfig,
   recallLogEntryStatusSchema,
   recallLogItemSchema,
   retainOutboxStatusSchema,
@@ -30,12 +33,14 @@ import {
   type RecallLogEntry,
   type RecallLogEntryStatus,
   type RecallLogItem,
+  type RetainOutboxDelivery,
   type RetainOutboxItem,
   type RetainOutboxStatus,
   type RetainOutboxSummary,
   type ThreadHindsightOverrides,
 } from "../shared/types.js";
 import type { HindsightWireBank } from "./client.js";
+import type { RecallPipelineOutput } from "./recall-pipeline.js";
 
 /**
  * Plugin-owned SQLite persistence layer (`bb.storage.database()`).
@@ -189,6 +194,7 @@ const KV_AUTO_RECALL_CONFIG = "auto_recall_config";
 const KV_AUTO_RETAIN_CONFIG = "auto_retain_config";
 const KV_PENDING_NEW_THREAD_PREFIX = "pending_new_thread:";
 const KV_PENDING_NEW_THREAD_ONE_SHOT_PREFIX = "pending_new_thread_one_shot:";
+const KV_PENDING_CHILD_THREAD_PREFIX = "pending_child_thread:";
 const KV_ONE_SHOT_RECALL_PREFIX = "one_shot_recall:";
 const MAX_RECALL_LOG_PER_THREAD = 50;
 const MAX_RETAIN_OUTBOX_ROWS = 500;
@@ -298,7 +304,22 @@ export type RecallJobStatus =
   | "expired"
   | "failed";
 
-export interface StoredRecallJob {
+/**
+ * Value object identifying a durable recall slot — makes a `qmsg:` slot
+ * without a `queuedMessageId` unrepresentable at compile time.
+ */
+export type RecallSlot =
+  | { readonly kind: "thread"; readonly threadId: string }
+  | { readonly kind: "queued-message"; readonly threadId: string; readonly queuedMessageId: string };
+
+export function formatRecallSlotKey(slot: RecallSlot): string {
+  return slot.kind === "queued-message"
+    ? `qmsg:${slot.queuedMessageId}`
+    : `thread:${slot.threadId}`;
+}
+
+interface StoredRecallJobBase {
+  slot: RecallSlot;
   slotKey: string;
   threadId: string;
   queuedMessageId: string | null;
@@ -306,24 +327,60 @@ export interface StoredRecallJob {
   contentHash: string;
   query: string;
   excludeThreadIds: string[];
-  status: RecallJobStatus;
   generation: number;
   allowMidTurnSteer: boolean;
   storeInThreadSlot: boolean;
   releasedAt: string | null;
   logId: number | null;
-  resultJson: string | null;
   attempts: number;
-  lastError: string | null;
   createdAt: string;
   updatedAt: string;
   expiresAt: string;
 }
 
+export interface PendingRecallJob extends StoredRecallJobBase {
+  status: "pending";
+}
+
+export interface RunningRecallJob extends StoredRecallJobBase {
+  status: "running";
+}
+
+export interface ReadyRecallJob extends StoredRecallJobBase {
+  status: "ready";
+  /** Guaranteed non-null parsed pipeline output for every `ready` recall job. */
+  result: RecallPipelineOutput;
+}
+
+export interface ConsumedRecallJob extends StoredRecallJobBase {
+  status: "consumed";
+  result: RecallPipelineOutput | null;
+}
+
+export interface CancelledRecallJob extends StoredRecallJobBase {
+  status: "cancelled";
+}
+
+export interface ExpiredRecallJob extends StoredRecallJobBase {
+  status: "expired";
+}
+
+export interface FailedRecallJob extends StoredRecallJobBase {
+  status: "failed";
+  lastError: string;
+}
+
+export type StoredRecallJob =
+  | PendingRecallJob
+  | RunningRecallJob
+  | ReadyRecallJob
+  | ConsumedRecallJob
+  | CancelledRecallJob
+  | ExpiredRecallJob
+  | FailedRecallJob;
+
 export interface UpsertRecallJobInput {
-  slotKey: string;
-  threadId: string;
-  queuedMessageId: string | null;
+  slot: RecallSlot;
   banksKey: string;
   contentHash: string;
   query: string;
@@ -388,23 +445,32 @@ export interface HindsightStore {
     slotKey: string,
     banksKey: string,
     nowMs?: number,
-  ): StoredRecallJob | null;
-  claimNextPendingRecallJob(nowMs?: number): StoredRecallJob | null;
+  ): ReadyRecallJob | null;
+  claimNextPendingRecallJob(nowMs?: number): RunningRecallJob | null;
   promoteRecallJobForActiveTurn(slotKey: string): StoredRecallJob | null;
   markRecallJobReleased(slotKey: string): void;
   isQueuedMessageReleased(queuedMessageId: string): boolean;
   completeRecallJob(
     slotKey: string,
     generation: number,
-    opts: {
-      status: "ready" | "consumed" | "failed";
-      resultJson?: string | null;
-      error?: string | null;
-      ttlMs?: number;
-      /** Optional different slot (e.g. `thread:<threadId>`) to write the `ready` cache into. */
-      targetSlotKey?: string | null;
-      logId?: number | null;
-    },
+    opts:
+      | {
+          status: "ready";
+          result: RecallPipelineOutput;
+          ttlMs?: number;
+          /** Optional different slot (e.g. `thread:<threadId>`) to write the `ready` cache into. */
+          targetSlotKey?: string | null;
+          logId?: number | null;
+        }
+      | {
+          status: "consumed";
+          logId?: number | null;
+        }
+      | {
+          status: "failed";
+          error: string;
+          logId?: number | null;
+        },
   ): { applied: boolean; supersededTargetLogId: number | null };
   cancelRecallJob(slotKey: string): { cancelled: boolean; logId: number | null; threadId: string | null };
   cancelThreadRecallJobs(threadId: string): Array<{ logId: number | null; threadId: string }>;
@@ -468,6 +534,17 @@ export interface HindsightStore {
   claimPendingNewThreadOverrides(
     projectId: string | null,
     threadId: string,
+  ): ThreadHindsightOverrides | null;
+
+  getPendingChildThreadOverrides(parentThreadId: string): ThreadHindsightOverrides;
+  setPendingChildThreadOverrides(
+    parentThreadId: string,
+    overrides: ThreadHindsightOverrides,
+  ): ThreadHindsightOverrides;
+  clearPendingChildThreadOverrides(parentThreadId: string): void;
+  claimPendingChildThreadOverrides(
+    parentThreadId: string,
+    childThreadId: string,
   ): ThreadHindsightOverrides | null;
 }
 
@@ -617,11 +694,38 @@ const VALID_RECALL_JOB_STATUSES = new Set<RecallJobStatus>([
   "failed",
 ]);
 
+function parsePipelineOutputJson(raw: string | null): RecallPipelineOutput | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const obj = parsed as Partial<RecallPipelineOutput>;
+    if (typeof obj.query !== "string" || !Array.isArray(obj.banks) || !Array.isArray(obj.items)) {
+      return null;
+    }
+    return obj as RecallPipelineOutput;
+  } catch {
+    return null;
+  }
+}
+
+function buildRecallSlot(row: Pick<RecallJobRow, "thread_id" | "queued_message_id">): RecallSlot {
+  if (row.queued_message_id) {
+    return {
+      kind: "queued-message",
+      threadId: row.thread_id,
+      queuedMessageId: row.queued_message_id,
+    };
+  }
+  return { kind: "thread", threadId: row.thread_id };
+}
+
 function mapRecallJobRow(row: RecallJobRow): StoredRecallJob {
   const status: RecallJobStatus = VALID_RECALL_JOB_STATUSES.has(row.status as RecallJobStatus)
     ? (row.status as RecallJobStatus)
     : "failed";
-  return {
+  const base: StoredRecallJobBase = {
+    slot: buildRecallSlot(row),
     slotKey: row.slot_key,
     threadId: row.thread_id,
     queuedMessageId: row.queued_message_id,
@@ -629,19 +733,42 @@ function mapRecallJobRow(row: RecallJobRow): StoredRecallJob {
     contentHash: row.content_hash,
     query: row.query,
     excludeThreadIds: parseJsonStringArray(row.exclude_thread_ids_json),
-    status,
     generation: row.generation,
     allowMidTurnSteer: row.allow_mid_turn_steer === 1,
     storeInThreadSlot: row.store_in_thread_slot === 1,
     releasedAt: row.released_at,
     logId: row.log_id,
-    resultJson: row.result_json,
     attempts: row.attempts,
-    lastError: row.last_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     expiresAt: row.expires_at,
   };
+
+  switch (status) {
+    case "pending":
+      return { ...base, status: "pending" };
+    case "running":
+      return { ...base, status: "running" };
+    case "ready": {
+      const parsed = parsePipelineOutputJson(row.result_json);
+      if (parsed) {
+        return { ...base, status: "ready", result: parsed };
+      }
+      return {
+        ...base,
+        status: "failed",
+        lastError: row.last_error || "Corrupt recall cache payload",
+      };
+    }
+    case "consumed":
+      return { ...base, status: "consumed", result: parsePipelineOutputJson(row.result_json) };
+    case "cancelled":
+      return { ...base, status: "cancelled" };
+    case "expired":
+      return { ...base, status: "expired" };
+    case "failed":
+      return { ...base, status: "failed", lastError: row.last_error || "Recall job failed" };
+  }
 }
 
 function parseJsonStringArray(raw: string): string[] {
@@ -669,8 +796,52 @@ function parseJsonStringRecord(raw: string): Record<string, string> {
   }
 }
 
-function mapRetainOutboxRow(row: RetainOutboxRow): RetainOutboxItem {
+function buildOutboxDelivery(row: RetainOutboxRow): RetainOutboxDelivery {
   const parsedStatus = retainOutboxStatusSchema.safeParse(row.status);
+  const status: RetainOutboxStatus = parsedStatus.success ? parsedStatus.data : "pending";
+  const maxAttempts = Math.max(1, row.max_attempts);
+  switch (status) {
+    case "sent":
+      return {
+        status: "sent",
+        attempts: Math.max(1, row.attempts),
+        maxAttempts,
+        sentAt: row.sent_at || row.updated_at || row.created_at,
+        remoteOperationId: row.remote_operation_id,
+      };
+    case "retrying":
+      return {
+        status: "retrying",
+        attempts: Math.max(1, row.attempts),
+        maxAttempts,
+        nextRetryAt: row.next_retry_at || row.updated_at || row.created_at,
+        lastError: row.last_error || "Retain delivery failed; retry scheduled",
+      };
+    case "failed":
+      return {
+        status: "failed",
+        attempts: Math.max(1, row.attempts),
+        maxAttempts,
+        lastError: row.last_error || "Retain delivery failed",
+      };
+    case "blocked":
+      return {
+        status: "blocked",
+        attempts: Math.max(0, row.attempts),
+        maxAttempts,
+        lastError: row.last_error || "Blocked by secret guard",
+      };
+    case "pending":
+    default:
+      return {
+        status: "pending",
+        attempts: Math.max(0, row.attempts),
+        maxAttempts,
+      };
+  }
+}
+
+function mapRetainOutboxRow(row: RetainOutboxRow): RetainOutboxItem {
   return {
     id: row.id,
     operationId: row.operation_id,
@@ -679,12 +850,7 @@ function mapRetainOutboxRow(row: RetainOutboxRow): RetainOutboxItem {
     turnKey: row.turn_key,
     bankRef: row.bank_ref,
     updateMode: row.update_mode === "replace" ? "replace" : "append",
-    status: parsedStatus.success ? parsedStatus.data : "pending",
-    attempts: row.attempts,
-    maxAttempts: row.max_attempts,
-    nextRetryAt: row.next_retry_at,
-    lastError: row.last_error,
-    remoteOperationId: row.remote_operation_id,
+    delivery: buildOutboxDelivery(row),
     tags: parseJsonStringArray(row.tags_json),
     metadata: parseJsonStringRecord(row.metadata_json),
     content: row.content,
@@ -694,7 +860,6 @@ function mapRetainOutboxRow(row: RetainOutboxRow): RetainOutboxItem {
     toolCallCount: row.tool_call_count,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
-    sentAt: row.sent_at,
   };
 }
 
@@ -725,8 +890,7 @@ interface ServerBankRow {
 function parseConnectionJson(raw: string | null): ConnectionStatus {
   if (!raw) return DEFAULT_CONNECTION_STATUS;
   try {
-    const parsed = connectionStatusSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : DEFAULT_CONNECTION_STATUS;
+    return parseConnectionStatus(JSON.parse(raw));
   } catch {
     return DEFAULT_CONNECTION_STATUS;
   }
@@ -1181,7 +1345,8 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       overrides.autoRecall !== undefined ||
       overrides.autoRetain !== undefined ||
       overrides.recallBanks !== undefined ||
-      overrides.retainBanks !== undefined
+      overrides.retainBanks !== undefined ||
+      overrides.firstTurnWait !== undefined
     );
   }
 
@@ -1236,15 +1401,20 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
     }
 
     const rawMentions = readJson<unknown>(KV_MENTION_CONFIG, null);
-    const parsedMentions = mentionFilterConfigSchema.safeParse(rawMentions);
-    if (parsedMentions.success && parsedMentions.data.customBanks.length > 0) {
-      const normalized = normalizeBankRefs(parsedMentions.data.customBanks, fallbackServerId);
-      const filtered = normalized.filter((ref) => ref !== targetRef);
-      if (filtered.length !== normalized.length) {
-        writeJson(KV_MENTION_CONFIG, {
-          ...parsedMentions.data,
-          customBanks: filtered,
-        });
+    if (rawMentions) {
+      const parsedMentions = parseMentionFilterConfig(rawMentions);
+      if (parsedMentions.bankScope.kind === "custom") {
+        const normalized = normalizeBankRefs(parsedMentions.bankScope.banks, fallbackServerId);
+        const filtered = normalized.filter((ref) => ref !== targetRef);
+        if (filtered.length !== normalized.length) {
+          writeJson(KV_MENTION_CONFIG, {
+            ...parsedMentions,
+            bankScope:
+              filtered.length > 0
+                ? { kind: "custom", banks: filtered }
+                : { kind: "thread" },
+          } satisfies MentionFilterConfig);
+        }
       }
     }
   }
@@ -1375,14 +1545,19 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
         writeJson(KV_DEFAULT_RETAIN_BANKS, filtered);
       }
       const prevMentions = readJson<unknown>(KV_MENTION_CONFIG, null);
-      const parsedMentions = mentionFilterConfigSchema.safeParse(prevMentions);
-      if (parsedMentions.success && parsedMentions.data.customBanks.length > 0) {
-        const nextCustom = pruneServerFromBankList(parsedMentions.data.customBanks, serverId);
-        if (nextCustom.length !== parsedMentions.data.customBanks.length) {
-          writeJson(KV_MENTION_CONFIG, {
-            ...parsedMentions.data,
-            customBanks: nextCustom,
-          });
+      if (prevMentions) {
+        const parsedMentions = parseMentionFilterConfig(prevMentions);
+        if (parsedMentions.bankScope.kind === "custom") {
+          const nextCustom = pruneServerFromBankList(parsedMentions.bankScope.banks, serverId);
+          if (nextCustom.length !== parsedMentions.bankScope.banks.length) {
+            writeJson(KV_MENTION_CONFIG, {
+              ...parsedMentions,
+              bankScope:
+                nextCustom.length > 0
+                  ? { kind: "custom", banks: nextCustom }
+                  : { kind: "thread" },
+            } satisfies MentionFilterConfig);
+          }
         }
       }
 
@@ -1538,30 +1713,38 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
 
     getMentionConfig(): MentionFilterConfig {
       const raw = readJson<unknown>(KV_MENTION_CONFIG, null);
-      const parsed = mentionFilterConfigSchema.safeParse(raw);
-      if (!parsed.success) return DEFAULT_MENTION_CONFIG;
+      if (!raw) return DEFAULT_MENTION_CONFIG;
+      const parsed = parseMentionFilterConfig(raw);
+      if (parsed.bankScope.kind !== "custom") return parsed;
       const fallbackServerId = getDefaultServerId();
+      const banks = normalizeBankRefs(parsed.bankScope.banks, fallbackServerId);
       return {
-        ...parsed.data,
-        customBanks: normalizeBankRefs(parsed.data.customBanks, fallbackServerId),
+        ...parsed,
+        bankScope:
+          banks.length > 0 ? { kind: "custom", banks } : { kind: "thread" },
       };
     },
 
     setMentionConfig(config: MentionFilterConfig): MentionFilterConfig {
       const fallbackServerId = getDefaultServerId();
       const parsed = mentionFilterConfigSchema.parse(config);
-      const normalized: MentionFilterConfig = {
-        ...parsed,
-        customBanks: normalizeBankRefs(parsed.customBanks, fallbackServerId),
-      };
+      const normalized: MentionFilterConfig =
+        parsed.bankScope.kind === "custom"
+          ? {
+              ...parsed,
+              bankScope: {
+                kind: "custom",
+                banks: normalizeBankRefs(parsed.bankScope.banks, fallbackServerId),
+              },
+            }
+          : parsed;
       writeJson(KV_MENTION_CONFIG, normalized);
       return normalized;
     },
 
     getAutoRecallConfig(): AutoRecallConfig {
       const raw = readJson<unknown>(KV_AUTO_RECALL_CONFIG, null);
-      const parsed = autoRecallConfigSchema.safeParse(raw);
-      return parsed.success ? parsed.data : DEFAULT_AUTO_RECALL_CONFIG;
+      return raw ? parseAutoRecallConfig(raw) : DEFAULT_AUTO_RECALL_CONFIG;
     },
 
     setAutoRecallConfig(config: AutoRecallConfig): AutoRecallConfig {
@@ -1572,8 +1755,7 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
 
     getAutoRetainConfig(): AutoRetainConfig {
       const raw = readJson<unknown>(KV_AUTO_RETAIN_CONFIG, null);
-      const parsed = autoRetainConfigSchema.safeParse(raw);
-      return parsed.success ? parsed.data : DEFAULT_AUTO_RETAIN_CONFIG;
+      return raw ? parseAutoRetainConfig(raw) : DEFAULT_AUTO_RETAIN_CONFIG;
     },
 
     setAutoRetainConfig(config: AutoRetainConfig): AutoRetainConfig {
@@ -1730,7 +1912,11 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       const expiresIso = new Date(nowMs + Math.max(1_000, input.ttlMs)).toISOString();
-      const existing = selectRecallJobStmt.get(input.slotKey);
+      const slotKey = formatRecallSlotKey(input.slot);
+      const threadId = input.slot.threadId;
+      const queuedMessageId =
+        input.slot.kind === "queued-message" ? input.slot.queuedMessageId : null;
+      const existing = selectRecallJobStmt.get(slotKey);
 
       if (
         existing &&
@@ -1761,9 +1947,9 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
 
       const nextGen = (existing?.generation ?? 0) + 1;
       upsertRecallJobStmt.run(
-        input.slotKey,
-        input.threadId,
-        input.queuedMessageId,
+        slotKey,
+        threadId,
+        queuedMessageId,
         input.banksKey,
         input.contentHash,
         input.query,
@@ -1781,7 +1967,7 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
         nowIso,
         expiresIso,
       );
-      const saved = selectRecallJobStmt.get(input.slotKey);
+      const saved = selectRecallJobStmt.get(slotKey);
       return {
         job: mapRecallJobRow(saved!),
         enqueued: true,
@@ -1813,7 +1999,7 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       slotKey: string,
       banksKey: string,
       nowMs = Date.now(),
-    ): StoredRecallJob | null {
+    ): ReadyRecallJob | null {
       const nowIso = new Date(nowMs).toISOString();
       const row = selectRecallJobStmt.get(slotKey);
       if (!row || row.status !== "ready") return null;
@@ -1824,19 +2010,23 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       if (row.banks_key !== banksKey || !row.result_json) {
         return null;
       }
+      const parsedResult = parsePipelineOutputJson(row.result_json);
+      if (!parsedResult) return null;
       const info = claimReadyRecallJobStmt.run(nowIso, slotKey, banksKey, nowIso);
       if (Number(info.changes ?? 0) !== 1) return null;
-      return mapRecallJobRow({ ...row, status: "consumed", updated_at: nowIso });
+      const mapped = mapRecallJobRow(row);
+      return mapped.status === "ready" ? { ...mapped, updatedAt: nowIso, result: parsedResult } : null;
     },
 
-    claimNextPendingRecallJob(nowMs = Date.now()): StoredRecallJob | null {
+    claimNextPendingRecallJob(nowMs = Date.now()): RunningRecallJob | null {
       const nowIso = new Date(nowMs).toISOString();
       const candidate = selectNextPendingRecallJobStmt.get(nowIso);
       if (!candidate) return null;
       const info = markRecallJobRunningStmt.run(nowIso, candidate.slot_key, candidate.generation);
       if (Number(info.changes ?? 0) !== 1) return null;
       const updated = selectRecallJobStmt.get(candidate.slot_key);
-      return updated ? mapRecallJobRow(updated) : null;
+      const mapped = updated ? mapRecallJobRow(updated) : null;
+      return mapped?.status === "running" ? mapped : null;
     },
 
     promoteRecallJobForActiveTurn(slotKey: string): StoredRecallJob | null {
@@ -1861,18 +2051,28 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
     completeRecallJob(
       slotKey: string,
       generation: number,
-      opts: {
-        status: "ready" | "consumed" | "failed";
-        resultJson?: string | null;
-        error?: string | null;
-        ttlMs?: number;
-        targetSlotKey?: string | null;
-        logId?: number | null;
-      },
+      opts:
+        | {
+            status: "ready";
+            result: RecallPipelineOutput;
+            ttlMs?: number;
+            targetSlotKey?: string | null;
+            logId?: number | null;
+          }
+        | {
+            status: "consumed";
+            logId?: number | null;
+          }
+        | {
+            status: "failed";
+            error: string;
+            logId?: number | null;
+          },
     ): { applied: boolean; supersededTargetLogId: number | null } {
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      const expiresIso = new Date(nowMs + Math.max(1_000, opts.ttlMs ?? STALE_PREWARM_TTL_MS)).toISOString();
+      const ttlMs = opts.status === "ready" ? (opts.ttlMs ?? STALE_PREWARM_TTL_MS) : STALE_PREWARM_TTL_MS;
+      const expiresIso = new Date(nowMs + Math.max(1_000, ttlMs)).toISOString();
       const current = selectRecallJobStmt.get(slotKey);
       if (
         !current ||
@@ -1882,6 +2082,8 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
         return { applied: false, supersededTargetLogId: null };
       }
 
+      const resultJson = opts.status === "ready" ? JSON.stringify(opts.result) : null;
+      const errorMsg = opts.status === "failed" ? opts.error : null;
       const targetSlot =
         opts.status === "ready" && opts.targetSlotKey && opts.targetSlotKey !== slotKey
           ? opts.targetSlotKey
@@ -1924,7 +2126,7 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
           1,
           null,
           opts.logId ?? current.log_id,
-          opts.resultJson ?? null,
+          resultJson,
           current.attempts,
           null,
           nowIso,
@@ -1936,8 +2138,8 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
 
       const info = completeRecallJobSameSlotStmt.run(
         opts.status,
-        opts.resultJson ?? null,
-        opts.error ?? null,
+        resultJson,
+        errorMsg,
         opts.logId ?? null,
         nowIso,
         expiresIso,
@@ -2275,6 +2477,50 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
         }
       }
       rememberClaim(threadId, null);
+      return null;
+    },
+
+    getPendingChildThreadOverrides(parentThreadId: string): ThreadHindsightOverrides {
+      const raw = readJson<unknown>(`${KV_PENDING_CHILD_THREAD_PREFIX}${parentThreadId}`, null);
+      const parsed = threadOverridesSchema.safeParse(raw);
+      return parsed.success ? parsed.data : {};
+    },
+
+    setPendingChildThreadOverrides(
+      parentThreadId: string,
+      overrides: ThreadHindsightOverrides,
+    ): ThreadHindsightOverrides {
+      const parsed = threadOverridesSchema.parse(overrides);
+      const key = `${KV_PENDING_CHILD_THREAD_PREFIX}${parentThreadId}`;
+      if (!hasAnyOverrideKeys(parsed)) {
+        deleteKvStmt.run(key);
+        return {};
+      }
+      writeJson(key, parsed);
+      return parsed;
+    },
+
+    clearPendingChildThreadOverrides(parentThreadId: string): void {
+      deleteKvStmt.run(`${KV_PENDING_CHILD_THREAD_PREFIX}${parentThreadId}`);
+    },
+
+    claimPendingChildThreadOverrides(
+      parentThreadId: string,
+      childThreadId: string,
+    ): ThreadHindsightOverrides | null {
+      const claimKey = `child:${childThreadId}`;
+      if (claimedByThread.has(claimKey)) {
+        return claimedByThread.get(claimKey) ?? null;
+      }
+      const key = `${KV_PENDING_CHILD_THREAD_PREFIX}${parentThreadId}`;
+      const raw = readJson<unknown>(key, null);
+      const parsed = threadOverridesSchema.safeParse(raw);
+      if (parsed.success && hasAnyOverrideKeys(parsed.data)) {
+        deleteKvStmt.run(key);
+        rememberClaim(claimKey, parsed.data);
+        return parsed.data;
+      }
+      rememberClaim(claimKey, null);
       return null;
     },
   };

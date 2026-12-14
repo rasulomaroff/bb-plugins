@@ -23,6 +23,15 @@ export const REALTIME_CHANNELS = {
 /** Separator between serverId and bankId in canonical BankRef strings (`<serverId>/<bankId>`). */
 export const BANK_REF_SEPARATOR = "/";
 
+/**
+ * Branded canonical bank reference (`<serverId>/<bankId>`).
+ * Use `formatBankRef` / `asBankRef` / `bankRefSchema` to construct or parse.
+ */
+export type BankRef = string & { readonly __brand: "BankRef" };
+
+/** Branded Hindsight server identifier slug. */
+export type ServerId = string & { readonly __brand: "ServerId" };
+
 /** Trim, drop blanks, and deduplicate string identifiers while preserving order. */
 export function normalizeStringIds(ids: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -36,9 +45,9 @@ export function normalizeStringIds(ids: readonly string[]): string[] {
   return out;
 }
 
-/** Build a canonical `<serverId>/<bankId>` reference string. */
-export function formatBankRef(serverId: string, bankId: string): string {
-  return `${serverId.trim()}${BANK_REF_SEPARATOR}${bankId.trim()}`;
+/** Build a canonical `<serverId>/<bankId>` BankRef value object. */
+export function formatBankRef(serverId: string, bankId: string): BankRef {
+  return `${serverId.trim()}${BANK_REF_SEPARATOR}${bankId.trim()}` as BankRef;
 }
 
 /**
@@ -61,6 +70,12 @@ export function parseBankRef(
   const fallback = fallbackServerId?.trim();
   if (!fallback) return null;
   return { serverId: fallback, bankId: trimmed };
+}
+
+/** Parse and return a branded canonical `BankRef`, or `null` if invalid/unqualified. */
+export function asBankRef(raw: string, fallbackServerId?: string | null): BankRef | null {
+  const parsed = parseBankRef(raw, fallbackServerId);
+  return parsed ? formatBankRef(parsed.serverId, parsed.bankId) : null;
 }
 
 /** Extract the bare bank ID portion of a BankRef (or return the input if already bare). */
@@ -202,6 +217,13 @@ export const bankIdSchema = z
   .min(1, "Bank reference cannot be empty")
   .max(192, "Bank reference must be at most 192 characters");
 
+export const bankRefSchema = bankIdSchema
+  .refine((val) => parseBankRef(val) !== null, "Bank reference must be <serverId>/<bankId>")
+  .transform((val) => {
+    const parsed = parseBankRef(val)!;
+    return formatBankRef(parsed.serverId, parsed.bankId);
+  });
+
 export const bankIdListSchema = z
   .array(bankIdSchema)
   .max(32, "At most 32 banks may be selected")
@@ -229,7 +251,23 @@ export const mentionSourceDescriptorSchema = z.object({
 });
 export type MentionSourceDescriptor = z.infer<typeof mentionSourceDescriptorSchema>;
 
-export const mentionBankScopeSchema = z.enum(["thread", "all", "custom"]);
+/**
+ * Strict ADT for `@hindsight` bank scope:
+ * - `thread`: search the active thread's Recall banks (or defaults)
+ * - `all`: search all enabled non-private banks
+ * - `custom`: search a guaranteed non-empty custom bank list
+ */
+export const mentionBankScopeSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("thread") }),
+  z.object({ kind: z.literal("all") }),
+  z.object({
+    kind: z.literal("custom"),
+    banks: bankIdListSchema.refine(
+      (banks) => banks.length > 0,
+      "Select at least one bank for custom mention bank scope.",
+    ),
+  }),
+]);
 export type MentionBankScope = z.infer<typeof mentionBankScopeSchema>;
 
 export const mentionFilterConfigSchema = z.object({
@@ -237,15 +275,65 @@ export const mentionFilterConfigSchema = z.object({
     .array(mentionSourceIdSchema)
     .transform((items) => Array.from(new Set(items))),
   bankScope: mentionBankScopeSchema,
-  customBanks: bankIdListSchema,
 });
 export type MentionFilterConfig = z.infer<typeof mentionFilterConfigSchema>;
 
 export const DEFAULT_MENTION_CONFIG: MentionFilterConfig = {
   enabledSources: ["pages", "mental_models"],
-  bankScope: "thread",
-  customBanks: [],
+  bankScope: { kind: "thread" },
 };
+
+/**
+ * Anti-corruption decoder: upgrades legacy flat
+ * `{ enabledSources, bankScope: "thread" | "all" | "custom", customBanks: [...] }`
+ * cleanly into the strict `MentionBankScope` ADT.
+ */
+export function parseMentionFilterConfig(raw: unknown): MentionFilterConfig {
+  const direct = mentionFilterConfigSchema.safeParse(raw);
+  if (direct.success) return direct.data;
+
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const sourcesParsed = z
+      .array(mentionSourceIdSchema)
+      .transform((items) => Array.from(new Set(items)))
+      .safeParse(obj.enabledSources);
+    const enabledSources = sourcesParsed.success
+      ? sourcesParsed.data
+      : DEFAULT_MENTION_CONFIG.enabledSources;
+
+    if (typeof obj.bankScope === "string") {
+      if (obj.bankScope === "all") {
+        return { enabledSources, bankScope: { kind: "all" } };
+      }
+      if (obj.bankScope === "custom") {
+        const banks = Array.isArray(obj.customBanks)
+          ? normalizeBankRefs(obj.customBanks.filter((b): b is string => typeof b === "string"))
+          : [];
+        if (banks.length > 0) {
+          return { enabledSources, bankScope: { kind: "custom", banks } };
+        }
+      }
+      return { enabledSources, bankScope: { kind: "thread" } };
+    }
+
+    if (obj.bankScope && typeof obj.bankScope === "object") {
+      const scopeObj = obj.bankScope as Record<string, unknown>;
+      if (scopeObj.kind === "all") return { enabledSources, bankScope: { kind: "all" } };
+      if (scopeObj.kind === "custom" && Array.isArray(scopeObj.banks)) {
+        const banks = normalizeBankRefs(
+          scopeObj.banks.filter((b): b is string => typeof b === "string"),
+        );
+        if (banks.length > 0) {
+          return { enabledSources, bankScope: { kind: "custom", banks } };
+        }
+      }
+      return { enabledSources, bankScope: { kind: "thread" } };
+    }
+  }
+
+  return DEFAULT_MENTION_CONFIG;
+}
 
 export const providerInfoSummarySchema = z.object({
   id: z.string(),
@@ -254,24 +342,73 @@ export const providerInfoSummarySchema = z.object({
 });
 export type ProviderInfoSummary = z.infer<typeof providerInfoSummarySchema>;
 
-export const connectionStatusSchema = z.object({
-  status: z.enum(["unknown", "connected", "error"]),
-  checkedAt: z.string().nullable(),
-  latencyMs: z.number().nonnegative().nullable(),
-  database: z.string().nullable(),
-  error: z.string().nullable(),
-  bankCount: z.number().int().nonnegative(),
-});
+export const connectionStatusSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("unknown") }),
+  z.object({
+    status: z.literal("connected"),
+    checkedAt: z.string().min(1),
+    latencyMs: z.number().nonnegative(),
+    database: z.string().nullable(),
+    bankCount: z.number().int().nonnegative(),
+  }),
+  z.object({
+    status: z.literal("error"),
+    checkedAt: z.string().min(1),
+    error: z.string().min(1),
+    latencyMs: z.number().nonnegative().nullable(),
+  }),
+]);
 export type ConnectionStatus = z.infer<typeof connectionStatusSchema>;
 
 export const DEFAULT_CONNECTION_STATUS: ConnectionStatus = {
   status: "unknown",
-  checkedAt: null,
-  latencyMs: null,
-  database: null,
-  error: null,
-  bankCount: 0,
 };
+
+/**
+ * Anti-corruption decoder: upgrades legacy flat ConnectionStatus rows stored in
+ * SQLite (`{ status, checkedAt, latencyMs, database, error, bankCount }`) cleanly.
+ */
+export function parseConnectionStatus(raw: unknown): ConnectionStatus {
+  const direct = connectionStatusSchema.safeParse(raw);
+  if (direct.success) return direct.data;
+
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const nowIso = new Date().toISOString();
+    const checkedAt =
+      typeof obj.checkedAt === "string" && obj.checkedAt.trim() ? obj.checkedAt : nowIso;
+    if (obj.status === "connected") {
+      return {
+        status: "connected",
+        checkedAt,
+        latencyMs:
+          typeof obj.latencyMs === "number" && Number.isFinite(obj.latencyMs) && obj.latencyMs >= 0
+            ? obj.latencyMs
+            : 0,
+        database: typeof obj.database === "string" ? obj.database : null,
+        bankCount:
+          typeof obj.bankCount === "number" && Number.isInteger(obj.bankCount) && obj.bankCount >= 0
+            ? obj.bankCount
+            : 0,
+      };
+    }
+    if (obj.status === "error") {
+      return {
+        status: "error",
+        checkedAt,
+        error:
+          typeof obj.error === "string" && obj.error.trim()
+            ? obj.error
+            : "Connection failed",
+        latencyMs:
+          typeof obj.latencyMs === "number" && Number.isFinite(obj.latencyMs) && obj.latencyMs >= 0
+            ? obj.latencyMs
+            : null,
+      };
+    }
+  }
+  return DEFAULT_CONNECTION_STATUS;
+}
 
 export const hindsightServerSummarySchema = z.object({
   id: serverIdSchema,
@@ -347,11 +484,17 @@ export const threadOverridesSchema = z.object({
   autoRetain: z.boolean().optional(),
   recallBanks: z.array(z.string()).optional(),
   retainBanks: z.array(z.string()).optional(),
+  /**
+   * Optional per-thread override for whether Turn 1 (`thread.status === "pending"`)
+   * waits up to the configured first-turn wait cap. Useful when launching child threads
+   * or starting a fresh thread that should skip or force Turn-1 waiting.
+   */
+  firstTurnWait: z.boolean().optional(),
 });
 export type ThreadHindsightOverrides = z.infer<typeof threadOverridesSchema>;
 
 /**
- * Patch payload sent by the UI when editing a thread's overrides.
+ * Patch payload sent by the UI or agent RPC when editing a thread's overrides.
  * - `undefined`: leave key untouched
  * - `null`: remove override (revert to inheriting default)
  * - concrete value: set per-thread override
@@ -363,6 +506,7 @@ export const threadOverridesPatchSchema = z
     autoRetain: z.boolean().nullable().optional(),
     recallBanks: bankIdListSchema.nullable().optional(),
     retainBanks: bankIdListSchema.nullable().optional(),
+    firstTurnWait: z.boolean().nullable().optional(),
   })
   .strict();
 export type ThreadOverridesPatch = z.infer<typeof threadOverridesPatchSchema>;
@@ -373,12 +517,14 @@ export const resolvedThreadConfigSchema = z.object({
   autoRetain: z.boolean(),
   recallBanks: z.array(z.string()),
   retainBanks: z.array(z.string()),
+  firstTurnWait: z.boolean(),
   overridden: z.object({
     enabled: z.boolean(),
     autoRecall: z.boolean(),
     autoRetain: z.boolean(),
     recallBanks: z.boolean(),
     retainBanks: z.boolean(),
+    firstTurnWait: z.boolean(),
   }),
   hasAnyOverride: z.boolean(),
 });
@@ -396,56 +542,79 @@ export const ALL_RECALL_FACT_TYPES: readonly RecallFactType[] = [
   "experience",
 ] as const;
 
+export const firstTurnOnlyPolicySchema = z.discriminatedUnion("strategy", [
+  z.object({
+    strategy: z.literal("recall"),
+    waitCapMs: z.number().int().min(1000).max(120000),
+    lateDelivery: z.enum(["drop", "mid-turn-steer"]),
+  }),
+  z.object({
+    strategy: z.literal("reflect"),
+    waitCapMs: z.number().int().min(1000).max(120000),
+    fallbackToRecall: z.boolean(),
+  }),
+]);
+export type FirstTurnOnlyPolicy = z.infer<typeof firstTurnOnlyPolicySchema>;
+
+export const everyTurnFirstTurnSchema = z.discriminatedUnion("mode", [
+  z.object({ mode: z.literal("inherit") }),
+  z.object({
+    mode: z.literal("custom"),
+    strategy: z.enum(["recall", "reflect"]),
+    waitCapMs: z.number().int().min(1000).max(120000),
+  }),
+]);
+export type EveryTurnFirstTurnPolicy = z.infer<typeof everyTurnFirstTurnSchema>;
+
+export const subsequentTurnsPolicySchema = z.discriminatedUnion("strategy", [
+  z.object({
+    strategy: z.literal("prewarmed"),
+    joinTimeoutMs: z.number().int().min(0).max(15000),
+    lateDelivery: z.enum(["next-turn", "mid-turn-steer"]),
+  }),
+  z.object({ strategy: z.literal("sync-recall") }),
+  z.object({ strategy: z.literal("sync-reflect") }),
+]);
+export type SubsequentTurnsPolicy = z.infer<typeof subsequentTurnsPolicySchema>;
+
+export const recallScheduleSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("first-turn-only"),
+    firstTurn: firstTurnOnlyPolicySchema,
+  }),
+  z.object({
+    kind: z.literal("every-turn"),
+    firstTurn: everyTurnFirstTurnSchema,
+    subsequentTurns: subsequentTurnsPolicySchema,
+  }),
+]);
+export type RecallSchedule = z.infer<typeof recallScheduleSchema>;
+
 export const autoRecallConfigSchema = z.object({
-  /**
-   * - `prewarmed` (default): runs recall asynchronously in the
-   *   background without aborting slow banks; waits up to `joinTimeoutMs` (default 3s)
-   *   and keeps running in the background so the next turn attaches instantly.
-   * - `recall`: sync Hindsight `/memories/recall` before each turn (blocks up to `timeoutMs`).
-   * - `reflect`: sync Hindsight `/reflect` before each turn (falls back to recall on error).
-   */
-  mode: autoRecallModeSchema,
-  /** Separate budget for automatic per-turn recall/reflect (independent of agent tool budgets). */
+  schedule: recallScheduleSchema,
+  applyFirstTurnWaitToChildThreads: z.boolean().default(true),
   budget: hindsightBudgetSchema,
-  /**
-   * Fact types surfaced by auto-recall and `hindsight_recall` when no explicit `types`
-   * are passed. Defaults to `["observation"]` for consolidated,
-   * deduplicated knowledge without duplicate raw world/experience rows.
-   */
   recallTypes: z.array(recallFactTypeSchema).default(["observation"]),
-  /** Maximum tokens requested from Hindsight per bank during auto-recall. */
   maxTokens: z.number().int().min(256).max(16384),
-  /** Hard character cap on the formatted `<hindsight-memory>` block injected into a turn. */
   maxInjectedChars: z.number().int().min(500).max(24000),
-  /** Optional minimum final ranking score (0–1); null disables score filtering. */
   minScore: z.number().min(0).max(1).nullable(),
-  /** Number of previous turns in the same thread to deduplicate already-injected memories against (0 disables). */
   dedupeWindowTurns: z.number().int().min(0).max(20),
-  /**
-   * Exclude memories tagged `thread:<currentThreadId>` during auto-recall via Hindsight's
-   * `tag_groups: [{ not: { tags: ["thread:<id>"], match: "any_strict" } }]` and `include.source_facts`
-   * so active threads do not echo what was just retained from their own context window.
-   */
   excludeCurrentThread: z.boolean().default(true),
-  /**
-   * Max wait (ms) before letting a turn proceed in Async Background (`prewarmed`) mode
-   * while the recall continues in the background (0 = never wait, default 3000 ms).
-   */
-  joinTimeoutMs: z.number().int().min(0).max(15000).default(3000),
-  /**
-   * Experimental: in Async Background (`prewarmed`) mode, if a background recall finishes
-   * while the current turn is still `active`, deliver the memories mid-turn via an
-   * `agent-only` steer message instead of waiting for the next turn. Off by default
-   * because some providers interrupt an active model response on steer.
-   */
-  injectMidTurnSteer: z.boolean().default(false),
-  /** HTTP timeout (ms) for sync recall/reflect and background fetches (default 30000 ms). */
-  timeoutMs: z.number().int().min(3000).max(60000),
+  timeoutMs: z.number().int().min(3000).max(120000),
 });
 export type AutoRecallConfig = z.infer<typeof autoRecallConfigSchema>;
 
 export const DEFAULT_AUTO_RECALL_CONFIG: AutoRecallConfig = {
-  mode: "prewarmed",
+  schedule: {
+    kind: "every-turn",
+    firstTurn: { mode: "inherit" },
+    subsequentTurns: {
+      strategy: "prewarmed",
+      joinTimeoutMs: 3000,
+      lateDelivery: "next-turn",
+    },
+  },
+  applyFirstTurnWaitToChildThreads: true,
   budget: "low",
   recallTypes: ["observation"],
   maxTokens: 2048,
@@ -453,10 +622,237 @@ export const DEFAULT_AUTO_RECALL_CONFIG: AutoRecallConfig = {
   minScore: null,
   dedupeWindowTurns: 5,
   excludeCurrentThread: true,
-  joinTimeoutMs: 3000,
-  injectMidTurnSteer: false,
   timeoutMs: 30000,
 };
+
+/**
+ * Anti-corruption decoder: transparently migrates legacy flat AutoRecallConfig rows
+ * (`{ mode, joinTimeoutMs, injectMidTurnSteer, ... }`) into the strict `RecallSchedule` ADT.
+ */
+export function parseAutoRecallConfig(raw: unknown): AutoRecallConfig {
+  const direct = autoRecallConfigSchema.safeParse(raw);
+  if (direct.success) return direct.data;
+
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const clampInt = (val: unknown, min: number, max: number, fallback: number): number => {
+      if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+      return Math.max(min, Math.min(max, Math.round(val)));
+    };
+    const legacyMode =
+      obj.mode === "recall" || obj.mode === "reflect" || obj.mode === "prewarmed"
+        ? obj.mode
+        : "prewarmed";
+    const joinTimeoutMs = clampInt(obj.joinTimeoutMs, 0, 15000, 3000);
+    const lateDelivery: "next-turn" | "mid-turn-steer" =
+      obj.injectMidTurnSteer === true ? "mid-turn-steer" : "next-turn";
+
+    const schedule: RecallSchedule =
+      legacyMode === "recall"
+        ? {
+            kind: "every-turn",
+            firstTurn: { mode: "inherit" },
+            subsequentTurns: { strategy: "sync-recall" },
+          }
+        : legacyMode === "reflect"
+          ? {
+              kind: "every-turn",
+              firstTurn: { mode: "inherit" },
+              subsequentTurns: { strategy: "sync-reflect" },
+            }
+          : {
+              kind: "every-turn",
+              firstTurn: { mode: "inherit" },
+              subsequentTurns: {
+                strategy: "prewarmed",
+                joinTimeoutMs,
+                lateDelivery,
+              },
+            };
+
+    const budgetParsed = hindsightBudgetSchema.safeParse(obj.budget);
+    const recallTypesParsed = z.array(recallFactTypeSchema).safeParse(obj.recallTypes);
+    const minScore =
+      typeof obj.minScore === "number" &&
+      Number.isFinite(obj.minScore) &&
+      obj.minScore >= 0 &&
+      obj.minScore <= 1
+        ? obj.minScore
+        : null;
+
+    const migrated = autoRecallConfigSchema.safeParse({
+      schedule,
+      applyFirstTurnWaitToChildThreads:
+        typeof obj.applyFirstTurnWaitToChildThreads === "boolean"
+          ? obj.applyFirstTurnWaitToChildThreads
+          : true,
+      budget: budgetParsed.success ? budgetParsed.data : DEFAULT_AUTO_RECALL_CONFIG.budget,
+      recallTypes: recallTypesParsed.success
+        ? recallTypesParsed.data
+        : DEFAULT_AUTO_RECALL_CONFIG.recallTypes,
+      maxTokens: clampInt(obj.maxTokens, 256, 16384, DEFAULT_AUTO_RECALL_CONFIG.maxTokens),
+      maxInjectedChars: clampInt(
+        obj.maxInjectedChars,
+        500,
+        24000,
+        DEFAULT_AUTO_RECALL_CONFIG.maxInjectedChars,
+      ),
+      minScore,
+      dedupeWindowTurns: clampInt(
+        obj.dedupeWindowTurns,
+        0,
+        20,
+        DEFAULT_AUTO_RECALL_CONFIG.dedupeWindowTurns,
+      ),
+      excludeCurrentThread:
+        typeof obj.excludeCurrentThread === "boolean"
+          ? obj.excludeCurrentThread
+          : DEFAULT_AUTO_RECALL_CONFIG.excludeCurrentThread,
+      timeoutMs: clampInt(obj.timeoutMs, 3000, 120000, DEFAULT_AUTO_RECALL_CONFIG.timeoutMs),
+    });
+    if (migrated.success) return migrated.data;
+  }
+
+  return DEFAULT_AUTO_RECALL_CONFIG;
+}
+
+export type TurnRecallPlan =
+  | { readonly kind: "skip" }
+  | {
+      readonly kind: "prewarmed";
+      readonly waitCapMs: number;
+      readonly lateDelivery: "next-turn" | "mid-turn-steer" | "drop";
+      readonly storeInThreadSlotOnOverflow: boolean;
+    }
+  | { readonly kind: "sync-recall"; readonly waitCapMs: number }
+  | { readonly kind: "sync-reflect"; readonly waitCapMs: number; readonly fallbackToRecall: boolean };
+
+export function shouldPrewarmSubsequentTurns(config: AutoRecallConfig): boolean {
+  return (
+    config.schedule.kind === "every-turn" &&
+    config.schedule.subsequentTurns.strategy === "prewarmed"
+  );
+}
+
+export function hasFirstTurnWaitBehavior(config: AutoRecallConfig): boolean {
+  return (
+    config.schedule.kind === "first-turn-only" ||
+    config.schedule.firstTurn.mode === "custom"
+  );
+}
+
+export function resolveEffectiveFirstTurnWait(
+  config: Pick<AutoRecallConfig, "applyFirstTurnWaitToChildThreads">,
+  opts: { isChildThread: boolean; override?: boolean },
+): boolean {
+  if (typeof opts.override === "boolean") return opts.override;
+  return opts.isChildThread ? config.applyFirstTurnWaitToChildThreads : true;
+}
+
+export function resolveTurnRecallPlan(
+  config: AutoRecallConfig,
+  ctx: {
+    isFirstTurn: boolean;
+    isChildThread: boolean;
+    firstTurnWaitOverride?: boolean;
+    oneShotRecall: boolean;
+  },
+): TurnRecallPlan {
+  if (ctx.oneShotRecall) {
+    const isReflect =
+      config.schedule.kind === "first-turn-only"
+        ? config.schedule.firstTurn.strategy === "reflect"
+        : config.schedule.subsequentTurns.strategy === "sync-reflect";
+    return isReflect
+      ? { kind: "sync-reflect", waitCapMs: config.timeoutMs, fallbackToRecall: true }
+      : { kind: "sync-recall", waitCapMs: config.timeoutMs };
+  }
+
+  const allowFirstTurnWait = resolveEffectiveFirstTurnWait(config, {
+    isChildThread: ctx.isChildThread,
+    override: ctx.firstTurnWaitOverride,
+  });
+
+  if (config.schedule.kind === "first-turn-only") {
+    if (!ctx.isFirstTurn) return { kind: "skip" };
+    const ft = config.schedule.firstTurn;
+    if (!allowFirstTurnWait) {
+      if (ft.strategy === "recall" && ft.lateDelivery === "mid-turn-steer") {
+        return {
+          kind: "prewarmed",
+          waitCapMs: 0,
+          lateDelivery: "mid-turn-steer",
+          storeInThreadSlotOnOverflow: false,
+        };
+      }
+      return { kind: "skip" };
+    }
+    if (ft.strategy === "reflect") {
+      return {
+        kind: "sync-reflect",
+        waitCapMs: ft.waitCapMs,
+        fallbackToRecall: ft.fallbackToRecall,
+      };
+    }
+    return {
+      kind: "prewarmed",
+      waitCapMs: ft.waitCapMs,
+      lateDelivery: ft.lateDelivery,
+      storeInThreadSlotOnOverflow: false,
+    };
+  }
+
+  const sub = config.schedule.subsequentTurns;
+  if (ctx.isFirstTurn && config.schedule.firstTurn.mode === "custom" && allowFirstTurnWait) {
+    const ft = config.schedule.firstTurn;
+    if (ft.strategy === "reflect") {
+      return { kind: "sync-reflect", waitCapMs: ft.waitCapMs, fallbackToRecall: true };
+    }
+    if (sub.strategy === "prewarmed") {
+      return {
+        kind: "prewarmed",
+        waitCapMs: ft.waitCapMs,
+        lateDelivery: sub.lateDelivery,
+        storeInThreadSlotOnOverflow: true,
+      };
+    }
+    return { kind: "sync-recall", waitCapMs: ft.waitCapMs };
+  }
+
+  if (sub.strategy === "prewarmed") {
+    return {
+      kind: "prewarmed",
+      waitCapMs: sub.joinTimeoutMs,
+      lateDelivery: sub.lateDelivery,
+      storeInThreadSlotOnOverflow: true,
+    };
+  }
+  if (sub.strategy === "sync-reflect") {
+    return { kind: "sync-reflect", waitCapMs: config.timeoutMs, fallbackToRecall: true };
+  }
+  return { kind: "sync-recall", waitCapMs: config.timeoutMs };
+}
+
+export function formatAutoRecallModeLabel(config: AutoRecallConfig): string {
+  if (config.schedule.kind === "first-turn-only") {
+    const secs = Math.round(config.schedule.firstTurn.waitCapMs / 1000);
+    return config.schedule.firstTurn.strategy === "reflect"
+      ? `Turn 1 Reflect (${secs}s)`
+      : `Turn 1 only (${secs}s)`;
+  }
+  const sub = config.schedule.subsequentTurns;
+  const base =
+    sub.strategy === "prewarmed"
+      ? "Async Background"
+      : sub.strategy === "sync-reflect"
+        ? "Sync Reflect"
+        : "Sync Recall";
+  if (config.schedule.firstTurn.mode === "custom") {
+    const secs = Math.round(config.schedule.firstTurn.waitCapMs / 1000);
+    return `${base} · Turn 1 ${secs}s`;
+  }
+  return base;
+}
 
 export const secretGuardModeSchema = z.enum(["redact", "block", "off"]);
 export type SecretGuardMode = z.infer<typeof secretGuardModeSchema>;
@@ -472,19 +868,19 @@ export const RETAIN_TAG_PLACEHOLDERS = [
   { key: "thread", token: "{thread}", example: "thr_abc123", description: "BB thread ID (used for current-thread exclusion)" },
 ] as const;
 
+export const retainToolCallsPolicySchema = z.discriminatedUnion("enabled", [
+  z.object({ enabled: z.literal(false) }),
+  z.object({
+    enabled: z.literal(true),
+    maxArgChars: z.number().int().min(40).max(1000).default(180),
+  }),
+]);
+export type RetainToolCallsPolicy = z.infer<typeof retainToolCallsPolicySchema>;
+
 export const autoRetainConfigSchema = z.object({
-  /** Deterministic local secret guard before persisting or sending turns (`redact` default). */
   secretGuard: secretGuardModeSchema.default("redact"),
-  /** Include concise non-Hindsight tool call summaries between User and Assistant blocks. */
-  includeToolCalls: z.boolean().default(true),
-  /** Maximum characters per retained turn (head+tail truncated if larger). */
+  toolCalls: retainToolCallsPolicySchema.default({ enabled: true, maxArgChars: 180 }),
   maxContentChars: z.number().int().min(1000).max(64000).default(16000),
-  /** Maximum characters per summarized tool call argument snippet. */
-  maxToolArgChars: z.number().int().min(40).max(1000).default(180),
-  /**
-   * `{placeholder}` tag templates attached to retained turns.
-   * Empty placeholders are cleanly dropped; static tags pass through verbatim.
-   */
   tagTemplates: z.array(z.string().trim().min(1).max(128)).max(24).default([
     "agent:{provider}",
     "machine:{machine}",
@@ -492,20 +888,16 @@ export const autoRetainConfigSchema = z.object({
     "project:{project}",
     "thread:{thread}",
   ]),
-  /** Source metadata label stored on retained items (e.g. `bb`). */
   retainSource: z.string().trim().min(1).max(48).default("bb"),
-  /** Maximum delivery attempts per outbox entry before marking as `failed`. */
   maxRetries: z.number().int().min(1).max(20).default(6),
-  /** Flush any unretained latest turn when a thread is archived or deleted. */
   flushOnArchiveOrDelete: z.boolean().default(true),
 });
 export type AutoRetainConfig = z.infer<typeof autoRetainConfigSchema>;
 
 export const DEFAULT_AUTO_RETAIN_CONFIG: AutoRetainConfig = {
   secretGuard: "redact",
-  includeToolCalls: true,
+  toolCalls: { enabled: true, maxArgChars: 180 },
   maxContentChars: 16000,
-  maxToolArgChars: 180,
   tagTemplates: [
     "agent:{provider}",
     "machine:{machine}",
@@ -518,6 +910,44 @@ export const DEFAULT_AUTO_RETAIN_CONFIG: AutoRetainConfig = {
   flushOnArchiveOrDelete: true,
 };
 
+/**
+ * Anti-corruption decoder: upgrades legacy flat AutoRetainConfig
+ * (`{ includeToolCalls, maxToolArgChars, ... }`) cleanly into strict `toolCalls` ADT.
+ */
+export function parseAutoRetainConfig(raw: unknown): AutoRetainConfig {
+  if (raw && typeof raw === "object" && "toolCalls" in (raw as Record<string, unknown>)) {
+    const direct = autoRetainConfigSchema.safeParse(raw);
+    if (direct.success) return direct.data;
+  }
+
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const includeToolCalls =
+      typeof obj.includeToolCalls === "boolean" ? obj.includeToolCalls : true;
+    const maxArgChars =
+      typeof obj.maxToolArgChars === "number" && Number.isFinite(obj.maxToolArgChars)
+        ? Math.max(40, Math.min(1000, Math.round(obj.maxToolArgChars)))
+        : 180;
+    const toolCalls: RetainToolCallsPolicy = includeToolCalls
+      ? { enabled: true, maxArgChars }
+      : { enabled: false };
+
+    const migrated = autoRetainConfigSchema.safeParse({
+      secretGuard: obj.secretGuard ?? DEFAULT_AUTO_RETAIN_CONFIG.secretGuard,
+      toolCalls,
+      maxContentChars: obj.maxContentChars ?? DEFAULT_AUTO_RETAIN_CONFIG.maxContentChars,
+      tagTemplates: obj.tagTemplates ?? DEFAULT_AUTO_RETAIN_CONFIG.tagTemplates,
+      retainSource: obj.retainSource ?? DEFAULT_AUTO_RETAIN_CONFIG.retainSource,
+      maxRetries: obj.maxRetries ?? DEFAULT_AUTO_RETAIN_CONFIG.maxRetries,
+      flushOnArchiveOrDelete:
+        obj.flushOnArchiveOrDelete ?? DEFAULT_AUTO_RETAIN_CONFIG.flushOnArchiveOrDelete,
+    });
+    if (migrated.success) return migrated.data;
+  }
+
+  return DEFAULT_AUTO_RETAIN_CONFIG;
+}
+
 export const retainOutboxStatusSchema = z.enum([
   "pending",
   "retrying",
@@ -527,6 +957,41 @@ export const retainOutboxStatusSchema = z.enum([
 ]);
 export type RetainOutboxStatus = z.infer<typeof retainOutboxStatusSchema>;
 
+export const retainOutboxDeliverySchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("pending"),
+    attempts: z.number().int().nonnegative(),
+    maxAttempts: z.number().int().positive(),
+  }),
+  z.object({
+    status: z.literal("retrying"),
+    attempts: z.number().int().positive(),
+    maxAttempts: z.number().int().positive(),
+    nextRetryAt: z.string().min(1),
+    lastError: z.string().min(1),
+  }),
+  z.object({
+    status: z.literal("sent"),
+    attempts: z.number().int().positive(),
+    maxAttempts: z.number().int().positive(),
+    sentAt: z.string().min(1),
+    remoteOperationId: z.string().nullable(),
+  }),
+  z.object({
+    status: z.literal("failed"),
+    attempts: z.number().int().positive(),
+    maxAttempts: z.number().int().positive(),
+    lastError: z.string().min(1),
+  }),
+  z.object({
+    status: z.literal("blocked"),
+    attempts: z.number().int().nonnegative(),
+    maxAttempts: z.number().int().positive(),
+    lastError: z.string().min(1),
+  }),
+]);
+export type RetainOutboxDelivery = z.infer<typeof retainOutboxDeliverySchema>;
+
 export const retainOutboxItemSchema = z.object({
   id: z.number().int().positive(),
   operationId: z.string(),
@@ -535,12 +1000,7 @@ export const retainOutboxItemSchema = z.object({
   turnKey: z.string(),
   bankRef: z.string(),
   updateMode: z.enum(["append", "replace"]).default("append"),
-  status: retainOutboxStatusSchema,
-  attempts: z.number().int().nonnegative(),
-  maxAttempts: z.number().int().positive(),
-  nextRetryAt: z.string().nullable(),
-  lastError: z.string().nullable(),
-  remoteOperationId: z.string().nullable(),
+  delivery: retainOutboxDeliverySchema,
   tags: z.array(z.string()),
   metadata: z.record(z.string(), z.string()),
   content: z.string(),
@@ -550,7 +1010,6 @@ export const retainOutboxItemSchema = z.object({
   toolCallCount: z.number().int().nonnegative(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  sentAt: z.string().nullable(),
 });
 export type RetainOutboxItem = z.infer<typeof retainOutboxItemSchema>;
 
@@ -679,9 +1138,14 @@ export type PluginStateResponse = z.infer<typeof pluginStateResponseSchema>;
 
 export const threadConfigResponseSchema = z.object({
   threadId: z.string(),
+  /** Whether this thread has never started its first turn (`status === "pending"`). */
+  isPendingFirstTurn: z.boolean().default(false),
+  /** Whether this thread was spawned as a child of another thread. */
+  isChildThread: z.boolean().default(false),
   resolved: resolvedThreadConfigSchema,
   overrides: threadOverridesSchema,
   defaults: globalDefaultsSchema,
+  autoRecall: autoRecallConfigSchema,
   servers: z.array(hindsightServerSummarySchema),
   banks: z.array(hindsightBankSchema),
   /** One-shot "Recall next turn" flag when Auto-Recall is off for this thread. */
@@ -694,6 +1158,7 @@ export const newThreadConfigResponseSchema = z.object({
   resolved: resolvedThreadConfigSchema,
   overrides: threadOverridesSchema,
   defaults: globalDefaultsSchema,
+  autoRecall: autoRecallConfigSchema,
   servers: z.array(hindsightServerSummarySchema),
   banks: z.array(hindsightBankSchema),
   /** Staged one-shot "Recall this turn" flag for the next newly created thread. */
