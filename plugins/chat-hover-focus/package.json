@@ -1,0 +1,43 @@
+{
+  "name": "bb-plugin-chat-hover-focus",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Focus the thread composer when the mouse enters a chat pane, without interrupting other inputs.",
+  "license": "MIT",
+  "keywords": [
+    "bb-plugin",
+    "composer",
+    "split-view",
+    "side-chat",
+    "mouse",
+    "keyboard"
+  ],
+  "engines": {
+    "bb": ">=0.50",
+    "bbPluginSdk": ">=0.6.157"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "bb": {
+    "name": "Chat Hover Focus",
+    "description": "Focus the thread composer when the mouse enters a chat pane, without interrupting other inputs.",
+    "branding": {
+      "icon": "MessageSquare"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": []
+  },
+  "bbMarketplace": {
+    "category": "utilities"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}
