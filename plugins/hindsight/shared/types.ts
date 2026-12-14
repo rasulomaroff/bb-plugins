@@ -342,6 +342,115 @@ export const providerInfoSummarySchema = z.object({
 });
 export type ProviderInfoSummary = z.infer<typeof providerInfoSummarySchema>;
 
+export const projectSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: z.enum(["personal", "standard"]).default("standard"),
+});
+export type ProjectSummary = z.infer<typeof projectSummarySchema>;
+
+export const hostSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  status: z.enum(["connected", "disconnected"]).default("connected"),
+});
+export type HostSummary = z.infer<typeof hostSummarySchema>;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Routing Rules (Per-Project / Machine / Provider Strict ADT)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Strict ADT for bank list overrides inside a routing rule:
+ * - `replace`: replace inherited bank list with `banks` (empty array intentionally clears)
+ * - `append`: append a guaranteed non-empty list of extra banks onto inherited banks
+ */
+export const bankRuleOverrideSchema = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("replace"),
+    banks: bankIdListSchema,
+  }),
+  z.object({
+    mode: z.literal("append"),
+    banks: bankIdListSchema.refine(
+      (banks) => banks.length > 0,
+      "Append bank rule requires at least one bank.",
+    ),
+  }),
+]);
+export type BankRuleOverride = z.infer<typeof bankRuleOverrideSchema>;
+
+/**
+ * Rule matcher: AND across non-empty dimensions, OR within each list.
+ * Must target at least one project, machine, or provider (no silent wildcard rules).
+ */
+export const routingRuleMatchSchema = z
+  .object({
+    projectIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(64)
+      .default([])
+      .transform(normalizeStringIds),
+    hostIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(64)
+      .default([])
+      .transform(normalizeStringIds),
+    providerIds: z
+      .array(z.string().trim().min(1).max(128))
+      .max(64)
+      .default([])
+      .transform(normalizeStringIds),
+  })
+  .refine(
+    (m) => m.projectIds.length > 0 || m.hostIds.length > 0 || m.providerIds.length > 0,
+    "A routing rule must match at least one project, machine, or provider.",
+  );
+export type RoutingRuleMatch = z.infer<typeof routingRuleMatchSchema>;
+
+/**
+ * Strict ADT for rule action:
+ * - `disable`: pauses Hindsight completely for matching threads (carries no bank/toggle fields)
+ * - `configure`: overrides one or more settings for matching threads (must override >= 1 field)
+ */
+export const routingRuleActionSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("disable") }),
+  z
+    .object({
+      kind: z.literal("configure"),
+      autoRecall: z.boolean().optional(),
+      autoRetain: z.boolean().optional(),
+      recallBanks: bankRuleOverrideSchema.optional(),
+      retainBanks: bankRuleOverrideSchema.optional(),
+      firstTurnWait: z.boolean().optional(),
+    })
+    .refine(
+      (a) =>
+        a.autoRecall !== undefined ||
+        a.autoRetain !== undefined ||
+        a.recallBanks !== undefined ||
+        a.retainBanks !== undefined ||
+        a.firstTurnWait !== undefined,
+      "A configure routing rule must override at least one setting.",
+    ),
+]);
+export type RoutingRuleAction = z.infer<typeof routingRuleActionSchema>;
+
+export const routingRuleSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(80),
+  enabled: z.boolean().default(true),
+  match: routingRuleMatchSchema,
+  action: routingRuleActionSchema,
+});
+export type RoutingRule = z.infer<typeof routingRuleSchema>;
+
+export const matchedRoutingRuleSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type MatchedRoutingRule = z.infer<typeof matchedRoutingRuleSchema>;
+
 export const connectionStatusSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unknown") }),
   z.object({
@@ -527,6 +636,8 @@ export const resolvedThreadConfigSchema = z.object({
     firstTurnWait: z.boolean(),
   }),
   hasAnyOverride: z.boolean(),
+  /** Ordered list of enabled routing rules that matched this thread context. */
+  matchedRules: z.array(matchedRoutingRuleSchema).default([]),
 });
 export type ResolvedThreadConfig = z.infer<typeof resolvedThreadConfigSchema>;
 
@@ -546,7 +657,7 @@ export const firstTurnOnlyPolicySchema = z.discriminatedUnion("strategy", [
   z.object({
     strategy: z.literal("recall"),
     waitCapMs: z.number().int().min(1000).max(120000),
-    lateDelivery: z.enum(["drop", "mid-turn-steer"]),
+    lateDelivery: z.enum(["next-turn", "mid-turn-steer", "drop"]),
   }),
   z.object({
     strategy: z.literal("reflect"),
@@ -718,6 +829,7 @@ export function parseAutoRecallConfig(raw: unknown): AutoRecallConfig {
 
 export type TurnRecallPlan =
   | { readonly kind: "skip" }
+  | { readonly kind: "attach-ready-only" }
   | {
       readonly kind: "prewarmed";
       readonly waitCapMs: number;
@@ -774,8 +886,12 @@ export function resolveTurnRecallPlan(
   });
 
   if (config.schedule.kind === "first-turn-only") {
-    if (!ctx.isFirstTurn) return { kind: "skip" };
     const ft = config.schedule.firstTurn;
+    if (!ctx.isFirstTurn) {
+      return ft.strategy === "recall" && ft.lateDelivery === "next-turn"
+        ? { kind: "attach-ready-only" }
+        : { kind: "skip" };
+    }
     if (!allowFirstTurnWait) {
       if (ft.strategy === "recall" && ft.lateDelivery === "mid-turn-steer") {
         return {
@@ -798,7 +914,7 @@ export function resolveTurnRecallPlan(
       kind: "prewarmed",
       waitCapMs: ft.waitCapMs,
       lateDelivery: ft.lateDelivery,
-      storeInThreadSlotOnOverflow: false,
+      storeInThreadSlotOnOverflow: ft.lateDelivery === "next-turn",
     };
   }
 
@@ -1128,7 +1244,10 @@ export const pluginStateResponseSchema = z.object({
   servers: z.array(hindsightServerSummarySchema),
   banks: z.array(hindsightBankSchema),
   providers: z.array(providerInfoSummarySchema),
+  projects: z.array(projectSummarySchema).default([]),
+  hosts: z.array(hostSummarySchema).default([]),
   disabledProviders: z.array(z.string()),
+  routingRules: z.array(routingRuleSchema).default([]),
   mentions: mentionFilterConfigSchema,
   mentionSources: z.array(mentionSourceDescriptorSchema),
   autoRecall: autoRecallConfigSchema,

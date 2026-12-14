@@ -7,7 +7,11 @@ import {
   parseMentionQuery,
   type MentionCandidate,
 } from "../core/mentions.js";
-import { parseThreadOverrides } from "../core/routing.js";
+import {
+  evaluateRoutingRules,
+  parseThreadOverrides,
+  resolveHostIdForEnvironment,
+} from "../core/routing.js";
 import type { ResolvedBankTarget, ServerRegistry } from "../core/servers.js";
 import type { HindsightStore } from "../core/store.js";
 import { formatBankRefLabel, normalizeBankRefs } from "../shared/types.js";
@@ -70,9 +74,22 @@ export function registerMentionsSurface({
       return store.getDefaultBanks().recallBanks.slice(0, MAX_BANKS_QUERIED);
     }
 
+    const routingRules = store.getRoutingRules();
+    const defaultBanks = store.getDefaultBanks();
+    let ruleTarget: {
+      projectId: string | null;
+      hostId: string | null;
+      providerId: string | null;
+    } = { projectId, hostId: null, providerId: null };
+
     if (threadId) {
       try {
-        const meta = await bb.sdk.threads.getPluginMetadata({ threadId, signal });
+        const [meta, thread] = await Promise.all([
+          bb.sdk.threads.getPluginMetadata({ threadId, signal }),
+          Promise.resolve()
+            .then(() => bb.sdk.threads.get({ threadId, signal }))
+            .catch(() => null),
+        ]);
         const overrides = parseThreadOverrides(meta);
         if (overrides.enabled === false) return [];
         if (overrides.recallBanks && overrides.recallBanks.length > 0) {
@@ -81,8 +98,16 @@ export function registerMentionsSurface({
             MAX_BANKS_QUERIED,
           );
         }
+        if (thread) {
+          const hostId = await resolveHostIdForEnvironment(bb, thread.environmentId, signal);
+          ruleTarget = {
+            projectId: thread.projectId ?? projectId,
+            hostId,
+            providerId: thread.providerId ?? null,
+          };
+        }
       } catch {
-        // Fall through to defaults if thread metadata isn't reachable yet.
+        // Fall through to rules/defaults if thread metadata isn't reachable yet.
       }
     } else {
       const staged = store.getPendingNewThreadOverrides(projectId);
@@ -95,7 +120,19 @@ export function registerMentionsSurface({
       }
     }
 
-    const defaults = store.getDefaultBanks().recallBanks;
+    if (routingRules.length > 0) {
+      const ruleEval = evaluateRoutingRules(routingRules, ruleTarget, {
+        defaultRecallBanks: defaultBanks.recallBanks,
+        defaultRetainBanks: defaultBanks.retainBanks,
+        defaultServerId,
+      });
+      if (ruleEval.enabled === false) return [];
+      if (ruleEval.recallBanks && ruleEval.recallBanks.length > 0) {
+        return ruleEval.recallBanks.slice(0, MAX_BANKS_QUERIED);
+      }
+    }
+
+    const defaults = defaultBanks.recallBanks;
     if (defaults.length > 0) return defaults.slice(0, MAX_BANKS_QUERIED);
 
     const privateServerIds = new Set(

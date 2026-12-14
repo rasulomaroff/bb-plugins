@@ -50,6 +50,7 @@ describe("core/routing & BankRef helpers", () => {
         firstTurnWait: false,
       },
       hasAnyOverride: false,
+      matchedRules: [],
     });
     expect(formatThreadSummary(resolved, [{ id: "cloud", name: "Cloud" }])).toBe("personal");
     expect(formatThreadSummary(resolved, TWO_SERVERS)).toBe("Cloud/personal");

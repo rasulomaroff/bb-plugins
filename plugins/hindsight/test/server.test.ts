@@ -2539,4 +2539,227 @@ describe("bb-plugin-hindsight server (multi-server)", () => {
 
     await harness.lifecycle.dispose();
   });
+
+  it("evaluates per-project / machine / provider routing rules across getState, agents.configure, tools, and thread config", async () => {
+    const recalledBanks: string[] = [];
+    const fakeClient: HindsightClient = {
+      health: async () => ({ status: "ok", database: "ok", latencyMs: 5 }),
+      listBanks: async () => [
+        {
+          bankId: "general",
+          name: "General",
+          mission: null,
+          factCount: 10,
+          displayAlias: null,
+          updatedAt: null,
+          lastWriteAt: null,
+        },
+        {
+          bankId: "work",
+          name: "Work",
+          mission: null,
+          factCount: 10,
+          displayAlias: null,
+          updatedAt: null,
+          lastWriteAt: null,
+        },
+      ],
+      inspectBank: async (bankId) => ({
+        bank: {
+          bankId,
+          name: bankId,
+          mission: null,
+          factCount: 10,
+          displayAlias: null,
+          updatedAt: null,
+          lastWriteAt: null,
+        },
+        latencyMs: 5,
+      }),
+      recall: async (bankId, opts) => {
+        recalledBanks.push(bankId);
+        return [
+          {
+            id: `mem-${bankId}`,
+            text: `Memory from ${bankId} for ${opts.query}`,
+            type: "observation",
+            context: null,
+            occurredStart: null,
+            occurredEnd: null,
+            mentionedAt: "2026-12-14T00:00:00Z",
+            tags: [],
+            score: 0.9,
+            metadata: {},
+          },
+        ];
+      },
+      reflect: async () => ({ text: "" }),
+      retain: async () => ({ success: true, async: true, operationId: null }),
+      searchPages: async () => [],
+      listPageTree: async () => [],
+      getPage: async () => ({
+        id: "p",
+        name: "p",
+        type: "page",
+        description: null,
+        tags: [],
+        body: "",
+        markdown: "",
+      }),
+      listMentalModels: async () => [],
+      getMentalModel: async () => ({
+        id: "m",
+        bankId: "general",
+        name: "m",
+        sourceQuery: null,
+        content: "",
+        tags: [],
+        lastRefreshedAt: null,
+        isStale: false,
+      }),
+      listDirectives: async () => [],
+      getDirective: async () => ({
+        id: "d",
+        bankId: "general",
+        name: "d",
+        content: "",
+        priority: 0,
+        isActive: true,
+        tags: [],
+      }),
+    };
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "hindsight",
+      agentSkillIds: [HINDSIGHT_SKILL_NAME],
+      experimental_declaredIconNames: ["recall", "reflect"],
+      settings: {
+        autoRecall: true,
+        autoRetain: true,
+        recallBudget: "mid",
+        reflectBudget: "mid",
+        timeoutMs: 10000,
+      },
+      sdk: {
+        providers: {
+          list: async () => [
+            { id: "codex", displayName: "Codex", available: true } as never,
+            { id: "pi", displayName: "Pi", available: true } as never,
+          ],
+        },
+        projects: {
+          list: async () => [
+            { id: "proj_work", name: "Work App", kind: "standard" } as never,
+            { id: "proj_secret", name: "Secrets", kind: "standard" } as never,
+          ],
+        },
+        hosts: {
+          list: async () => [
+            { id: "host_work_box", name: "Work Box", status: "connected" } as never,
+          ],
+        },
+        environments: {
+          get: async ({ environmentId }) =>
+            ({
+              id: environmentId,
+              hostId: environmentId === "env_work" ? "host_work_box" : "host_other",
+            }) as never,
+        },
+        threads: {
+          get: async ({ threadId }) =>
+            ({
+              id: threadId,
+              projectId: threadId === "thr_work" ? "proj_work" : "proj_secret",
+              providerId: "codex",
+              environmentId: threadId === "thr_work" ? "env_work" : "env_other",
+              status: "idle",
+              parentThreadId: null,
+            }) as never,
+          getPluginMetadata: async () => ({}),
+        },
+      },
+    });
+
+    const plugin = createHindsightPlugin({ createClient: () => fakeClient });
+    await plugin(bb);
+
+    await harness.behavior.callRpc("addServer", {
+      name: "Cloud",
+      apiUrl: "https://cloud.hindsight.test",
+      apiKey: "key",
+      isDefault: true,
+    });
+    await harness.behavior.callRpc("setDefaultBanks", {
+      recallBanks: ["cloud/general"],
+      retainBanks: ["cloud/general"],
+    });
+
+    await harness.behavior.callRpc("setRoutingRules", {
+      rules: [
+        {
+          id: "rule-disable-secret",
+          name: "Disable on Secrets",
+          enabled: true,
+          match: { projectIds: ["proj_secret"], hostIds: [], providerIds: [] },
+          action: { kind: "disable" },
+        },
+        {
+          id: "rule-work-route",
+          name: "Work App on Work Box",
+          enabled: true,
+          match: {
+            projectIds: ["proj_work"],
+            hostIds: ["host_work_box"],
+            providerIds: ["codex"],
+          },
+          action: {
+            kind: "configure",
+            recallBanks: { mode: "replace", banks: ["cloud/work"] },
+            retainBanks: { mode: "replace", banks: ["cloud/work"] },
+          },
+        },
+      ],
+    });
+
+    // 1. getState surfaces live projects, hosts, and persisted routingRules
+    const state = (await harness.behavior.callRpc("getState", null)) as PluginStateResponse;
+    expect(state.projects.map((p) => p.id)).toEqual(["proj_secret", "proj_work"]);
+    expect(state.hosts.map((h) => h.id)).toEqual(["host_work_box"]);
+    expect(state.routingRules).toHaveLength(2);
+
+    // 2. agents.configure disables tools on proj_secret and routes to cloud/work on proj_work+host_work_box+codex
+    const secretCfg = await harness.behavior.resolveAgentConfiguration({
+      ...makeConfigContext("codex"),
+      project: { id: "proj_secret", kind: "standard", name: "Secrets", gitRemoteUrl: null },
+      host: { id: "host_work_box", name: "Work Box" },
+    });
+    expect(secretCfg.tools).toEqual([]);
+
+    const workCfg = await harness.behavior.resolveAgentConfiguration({
+      ...makeConfigContext("codex"),
+      project: { id: "proj_work", kind: "standard", name: "Work App", gitRemoteUrl: null },
+      host: { id: "host_work_box", name: "Work Box" },
+    });
+    expect(workCfg.tools.length).toBeGreaterThan(0);
+    expect(workCfg.instructions).toContain('"work"');
+
+    // 3. getThreadConfig reflects matchedRules + resolved banks
+    const thrWorkCfg = (await harness.behavior.callRpc("getThreadConfig", {
+      threadId: "thr_work",
+    })) as ThreadConfigResponse;
+    expect(thrWorkCfg.resolved.recallBanks).toEqual(["cloud/work"]);
+    expect(thrWorkCfg.resolved.matchedRules).toEqual([
+      { id: "rule-work-route", name: "Work App on Work Box" },
+    ]);
+
+    // 4. Native hindsight_recall tool automatically hits the rule-routed bank (`work`)!
+    await harness.behavior.callAgentTool(
+      "hindsight_recall",
+      { query: "deployment checklist" },
+      { threadId: "thr_work" },
+    );
+    expect(recalledBanks).toEqual(["work"]);
+
+    await harness.lifecycle.dispose();
+  });
 });

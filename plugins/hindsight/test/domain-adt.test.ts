@@ -1,4 +1,6 @@
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it } from "vitest";
+import { createHindsightStore } from "../core/store.js";
 import {
   autoRecallConfigSchema,
   autoRetainConfigSchema,
@@ -14,9 +16,13 @@ import {
   resolveEffectiveFirstTurnWait,
   resolveTurnRecallPlan,
   retainOutboxDeliverySchema,
+  routingRuleSchema,
   shouldPrewarmSubsequentTurns,
   type AutoRecallConfig,
+  type GlobalDefaults,
+  type RoutingRule,
 } from "../shared/types.js";
+import { resolveThreadConfig } from "../core/routing.js";
 
 describe("Domain ADTs & Anti-Corruption Legacy Decoders", () => {
   it("rejects impossible states across strict Zod discriminated unions", () => {
@@ -47,7 +53,7 @@ describe("Domain ADTs & Anti-Corruption Legacy Decoders", () => {
       }).success,
     ).toBe(false);
 
-    // 3. RecallSchedule: first-turn-only cannot choose next-turn lateDelivery or waitCapMs < 1000
+    // 3. RecallSchedule: first-turn-only cannot have waitCapMs < 1000 or invalid lateDelivery
     expect(
       autoRecallConfigSchema.safeParse({
         ...DEFAULT_AUTO_RECALL_CONFIG,
@@ -69,7 +75,7 @@ describe("Domain ADTs & Anti-Corruption Legacy Decoders", () => {
           firstTurn: {
             strategy: "recall",
             waitCapMs: 15000,
-            lateDelivery: "next-turn",
+            lateDelivery: "invalid-mode",
           },
         },
       }).success,
@@ -346,5 +352,267 @@ describe("Domain ADTs & Anti-Corruption Legacy Decoders", () => {
         oneShotRecall: false,
       }),
     ).toEqual({ kind: "skip" });
+
+    // First-turn-only with lateDelivery: "next-turn" caches late Turn-1 recall and uses attach-ready-only on Turn 2+
+    const firstTurnNextTurn: AutoRecallConfig = {
+      ...DEFAULT_AUTO_RECALL_CONFIG,
+      schedule: {
+        kind: "first-turn-only",
+        firstTurn: { strategy: "recall", waitCapMs: 15000, lateDelivery: "next-turn" },
+      },
+    };
+    expect(shouldPrewarmSubsequentTurns(firstTurnNextTurn)).toBe(false);
+    expect(
+      resolveTurnRecallPlan(firstTurnNextTurn, {
+        isFirstTurn: true,
+        isChildThread: false,
+        oneShotRecall: false,
+      }),
+    ).toEqual({
+      kind: "prewarmed",
+      waitCapMs: 15000,
+      lateDelivery: "next-turn",
+      storeInThreadSlotOnOverflow: true,
+    });
+    expect(
+      resolveTurnRecallPlan(firstTurnNextTurn, {
+        isFirstTurn: false,
+        isChildThread: false,
+        oneShotRecall: false,
+      }),
+    ).toEqual({ kind: "attach-ready-only" });
+  });
+
+  it("never re-queues live running jobs during periodic sweeps and treats injected/steered recall logs as terminal", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "hindsight" });
+    const store = createHindsightStore(bb.storage.database(), bb.storage.migrate);
+
+    // 1. Periodic sweep must NOT touch an actively running job (preventing duplicate 15s-requeued fetches!)
+    const log = store.appendRecallLog({
+      threadId: "thr_slow_1",
+      queuedMessageId: "q_1",
+      mode: "prewarmed",
+      budget: "low",
+      query: "Slow 40s recall",
+      banks: ["cloud/personal"],
+      injectedCount: 0,
+      dedupedCount: 0,
+      droppedLowScoreCount: 0,
+      latencyMs: 0,
+      warmLatencyMs: null,
+      status: "warming",
+      error: null,
+      items: [],
+      formattedText: null,
+    });
+    store.upsertRecallJob({
+      slot: { kind: "thread", threadId: "thr_slow_1" },
+      banksKey: "cloud/personal",
+      contentHash: "hash_1",
+      query: "Slow 40s recall",
+      excludeThreadIds: ["thr_slow_1"],
+      allowMidTurnSteer: false,
+      storeInThreadSlot: false,
+      logId: log.id,
+      ttlMs: 120_000,
+    });
+    const claimed = store.claimNextPendingRecallJob();
+    expect(claimed?.status).toBe("running");
+
+    // Periodic sweep runs while job is still actively executing:
+    const swept = store.sweepExpiredRecallJobs();
+    expect(swept.expiredLogEntries).toEqual([]);
+    expect(store.getRecallJob("thread:thr_slow_1")?.status).toBe("running");
+    expect(store.claimNextPendingRecallJob()).toBeNull();
+
+    // Only startup recovery re-queues orphaned running jobs (after a process restart/reload):
+    const recovered = store.recoverRecallJobsOnStartup();
+    expect(recovered.requeuedCount).toBe(1);
+    expect(store.getRecallJob("thread:thr_slow_1")?.status).toBe("pending");
+
+    // 2. Delivered recall logs (`injected` / `steered`) are terminal and cannot be downgraded:
+    const injected = store.updateRecallLog(log.id, {
+      status: "injected",
+      injectedCount: 14,
+      latencyMs: 41449,
+      warmLatencyMs: 41449,
+    });
+    expect(injected?.status).toBe("injected");
+    expect(injected?.injectedAt).not.toBeNull();
+
+    const attemptedDowngrade = store.updateRecallLog(log.id, { status: "superseded" });
+    expect(attemptedDowngrade?.status).toBe("injected");
+    const attemptedExpire = store.updateRecallLog(log.id, { status: "expired" });
+    expect(attemptedExpire?.status).toBe("injected");
+
+    await harness.lifecycle.dispose();
+  });
+
+  it("enforces RoutingRule ADT invariants, priority cascade (replace/append/disable), thread precedence, and disabled-bank pruning", async () => {
+    // 1. Impossible routing rules rejected at schema boundary:
+    // - empty match criteria (no silent wildcard rules)
+    expect(
+      routingRuleSchema.safeParse({
+        id: "r_empty_match",
+        name: "Empty match",
+        enabled: true,
+        match: { projectIds: [], hostIds: [], providerIds: [] },
+        action: { kind: "disable" },
+      }).success,
+    ).toBe(false);
+    // - empty configure action (no no-op rules)
+    expect(
+      routingRuleSchema.safeParse({
+        id: "r_empty_action",
+        name: "Empty action",
+        enabled: true,
+        match: { projectIds: ["proj_1"], hostIds: [], providerIds: [] },
+        action: { kind: "configure" },
+      }).success,
+    ).toBe(false);
+    // - empty append bank list
+    expect(
+      routingRuleSchema.safeParse({
+        id: "r_empty_append",
+        name: "Empty append",
+        enabled: true,
+        match: { projectIds: ["proj_1"], hostIds: [], providerIds: [] },
+        action: {
+          kind: "configure",
+          recallBanks: { mode: "append", banks: [] },
+        },
+      }).success,
+    ).toBe(false);
+
+    // 2. Priority evaluation & replace/append cascading:
+    const defaults: GlobalDefaults = {
+      hasConfiguredServer: true,
+      defaultServerId: "cloud",
+      timeoutMs: 10000,
+      autoRecall: true,
+      autoRetain: true,
+      recallBudget: "mid",
+      reflectBudget: "mid",
+      defaultRecallBanks: ["cloud/general"],
+      defaultRetainBanks: ["cloud/general"],
+      serverSyncIntervalMinutes: 15,
+    };
+
+    const rules: RoutingRule[] = [
+      {
+        id: "r_secrets",
+        name: "Secrets repo off",
+        enabled: true,
+        match: { projectIds: ["proj_secrets"], hostIds: [], providerIds: [] },
+        action: { kind: "disable" },
+      },
+      {
+        id: "r_game_append",
+        name: "Game project append",
+        enabled: true,
+        match: { projectIds: ["proj_game"], hostIds: [], providerIds: [] },
+        action: {
+          kind: "configure",
+          recallBanks: { mode: "append", banks: ["cloud/game"] },
+          firstTurnWait: false,
+        },
+      },
+      {
+        id: "r_work_host",
+        name: "Work machine",
+        enabled: true,
+        match: { projectIds: [], hostIds: ["host_work"], providerIds: ["codex", "pi"] },
+        action: {
+          kind: "configure",
+          recallBanks: { mode: "replace", banks: ["work/team"] },
+          retainBanks: { mode: "replace", banks: ["work/team"] },
+          autoRetain: false,
+        },
+      },
+    ];
+
+    // Rule #1 disables proj_secrets unless explicitly re-enabled by thread override
+    const secretsResolved = resolveThreadConfig(defaults, {}, {
+      routingRules: rules,
+      target: { projectId: "proj_secrets", hostId: "host_work", providerId: "codex" },
+    });
+    expect(secretsResolved.enabled).toBe(false);
+    expect(secretsResolved.matchedRules).toEqual([{ id: "r_secrets", name: "Secrets repo off" }]);
+
+    const secretsOverridden = resolveThreadConfig(defaults, { enabled: true }, {
+      routingRules: rules,
+      target: { projectId: "proj_secrets", hostId: "host_work", providerId: "codex" },
+    });
+    expect(secretsOverridden.enabled).toBe(true);
+
+    // Rule #2 (append cloud/game) + Rule #3 (replace work/team on host_work + codex) cascade cleanly!
+    const cascaded = resolveThreadConfig(defaults, {}, {
+      routingRules: rules,
+      target: { projectId: "proj_game", hostId: "host_work", providerId: "codex" },
+    });
+    expect(cascaded.recallBanks).toEqual(["work/team", "cloud/game"]);
+    expect(cascaded.retainBanks).toEqual(["work/team"]);
+    expect(cascaded.autoRetain).toBe(false);
+    expect(cascaded.firstTurnWait).toBe(false);
+    expect(cascaded.matchedRules).toEqual([
+      { id: "r_game_append", name: "Game project append" },
+      { id: "r_work_host", name: "Work machine" },
+    ]);
+
+    // Thread override still beats matching routing rules
+    const threadWins = resolveThreadConfig(
+      defaults,
+      { recallBanks: ["cloud/custom"], autoRetain: true },
+      {
+        routingRules: rules,
+        target: { projectId: "proj_game", hostId: "host_work", providerId: "codex" },
+      },
+    );
+    expect(threadWins.recallBanks).toEqual(["cloud/custom"]);
+    expect(threadWins.autoRetain).toBe(true);
+
+    // 3. Disabling a bank prunes it from routing rules without leaving invalid empty append rules!
+    const { bb, harness } = createFakePluginHost({ pluginId: "hindsight" });
+    const store = createHindsightStore(bb.storage.database(), bb.storage.migrate);
+    store.upsertServer({
+      id: "cloud",
+      name: "Cloud",
+      apiUrl: "https://cloud.example",
+      timeoutMs: 10000,
+      isDefault: true,
+    });
+    store.setRoutingRules([
+      {
+        id: "r_only_game",
+        name: "Only append game",
+        enabled: true,
+        match: { projectIds: ["proj_game"], hostIds: [], providerIds: [] },
+        action: {
+          kind: "configure",
+          recallBanks: { mode: "append", banks: ["cloud/game"] },
+        },
+      },
+      {
+        id: "r_multi",
+        name: "Multi append",
+        enabled: true,
+        match: { projectIds: ["proj_game"], hostIds: [], providerIds: [] },
+        action: {
+          kind: "configure",
+          recallBanks: { mode: "append", banks: ["cloud/game", "cloud/general"] },
+        },
+      },
+    ]);
+
+    store.setBankEnabled("cloud", "game", false);
+    const remaining = store.getRoutingRules();
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.id).toBe("r_multi");
+    expect(remaining[0]!.action).toEqual({
+      kind: "configure",
+      recallBanks: { mode: "append", banks: ["cloud/general"] },
+    });
+
+    await harness.lifecycle.dispose();
   });
 });

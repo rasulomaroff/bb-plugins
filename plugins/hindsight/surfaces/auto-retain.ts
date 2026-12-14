@@ -18,7 +18,11 @@ import {
   renderRetainTags,
   type RetainTagContext,
 } from "../core/retain-tags.js";
-import { parseThreadOverrides, resolveThreadConfig } from "../core/routing.js";
+import {
+  parseThreadOverrides,
+  resolveHostIdForEnvironment,
+  resolveThreadConfig,
+} from "../core/routing.js";
 import { applySecretGuard } from "../core/secret-guard.js";
 import type { ServerRegistry } from "../core/servers.js";
 import type { HindsightStore } from "../core/store.js";
@@ -394,8 +398,16 @@ export function registerAutoRetainSurface(
     } catch {
       rawMetadata = {};
     }
+    const hostId = await resolveHostIdForEnvironment(bb, thread.environmentId);
     const overrides = parseThreadOverrides(rawMetadata);
-    const resolved = resolveThreadConfig(defaults, overrides);
+    const resolved = resolveThreadConfig(defaults, overrides, {
+      routingRules: store.getRoutingRules(),
+      target: {
+        projectId: thread.projectId ?? null,
+        hostId,
+        providerId: thread.providerId ?? null,
+      },
+    });
 
     if (!opts?.force && (!resolved.enabled || !resolved.autoRetain)) {
       return { enqueued: 0, blocked: false, reason: "Auto-retain disabled for thread" };
@@ -577,7 +589,15 @@ export function registerAutoRetainSurface(
     } catch {
       rawMetadata = {};
     }
-    const resolved = resolveThreadConfig(defaults, parseThreadOverrides(rawMetadata));
+    const hostId = await resolveHostIdForEnvironment(bb, thread.environmentId);
+    const resolved = resolveThreadConfig(defaults, parseThreadOverrides(rawMetadata), {
+      routingRules: store.getRoutingRules(),
+      target: {
+        projectId: thread.projectId ?? null,
+        hostId,
+        providerId: thread.providerId ?? null,
+      },
+    });
     const disabledBanks = new Set(store.getDisabledBanks());
     const validTargets = resolved.retainBanks.filter(
       (bankRef) => !disabledBanks.has(bankRef) && tryResolveBankTarget(bankRef) !== null,

@@ -347,7 +347,7 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
                 className={cn(
                   "h-5 px-1.5 text-[10px] font-normal",
                   resolved.enabled && resolved.autoRecall
-                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                    ? "border-emerald-500/40 text-emerald-700 dark:text-emerald-400"
                     : "text-muted-foreground",
                 )}
               >
@@ -356,6 +356,16 @@ export function HindsightInspectorTab({ threadId }: ExperimentalThreadTabProps) 
                   : resolved.autoRecall
                     ? `${autoRecall ? formatAutoRecallModeLabel(autoRecall) : "Auto-Recall"} · ${autoRecall?.budget ?? "low"}`
                     : "Auto-recall off"}
+              </Badge>
+            ) : null}
+            {resolved && resolved.matchedRules.length > 0 ? (
+              <Badge
+                variant="outline"
+                className="h-5 border-border/70 px-1.5 text-[10px] font-normal text-muted-foreground"
+              >
+                {resolved.matchedRules.length === 1
+                  ? `Rule: ${resolved.matchedRules[0]!.name}`
+                  : `${resolved.matchedRules.length} rules`}
               </Badge>
             ) : null}
           </div>

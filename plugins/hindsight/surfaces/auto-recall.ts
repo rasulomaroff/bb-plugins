@@ -8,7 +8,11 @@ import {
   type RecallPipelineOutput,
   type RecallTarget,
 } from "../core/recall-pipeline.js";
-import { parseThreadOverrides, resolveThreadConfig } from "../core/routing.js";
+import {
+  parseThreadOverrides,
+  resolveHostIdForEnvironment,
+  resolveThreadConfig,
+} from "../core/routing.js";
 import type { ServerRegistry } from "../core/servers.js";
 import {
   formatRecallSlotKey,
@@ -277,6 +281,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     threadId: string;
     projectId: string | null;
     providerId: string | null;
+    environmentId?: string | null;
     parentThreadId?: string | null;
     pluginMetadata?: unknown;
   }) {
@@ -309,10 +314,17 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       disabledProviders.includes(args.providerId) &&
       overrides.enabled !== true;
 
+    const hostId = await resolveHostIdForEnvironment(bb, args.environmentId);
     const isChildThread = Boolean(args.parentThreadId);
     const resolved = resolveThreadConfig(defaults, overrides, {
       isChildThread,
       applyFirstTurnWaitToChildThreads: autoRecallConfig.applyFirstTurnWaitToChildThreads,
+      routingRules: store.getRoutingRules(),
+      target: {
+        projectId: args.projectId,
+        hostId,
+        providerId: args.providerId,
+      },
     });
     const effectiveEnabled = resolved.enabled && !providerExcluded;
     const oneShotRecall =
@@ -497,7 +509,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
             handle.inlineJoinResolver = null;
             resolve(null);
           }
-          if (!disposed) {
+          if (!disposed && liveJob?.status !== "consumed") {
             markLogStatus(job.logId, job.threadId, { status: "superseded" });
           }
           return;
@@ -688,6 +700,10 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
     while (inFlightHandles.size < MAX_CONCURRENT_RECALL_JOBS) {
       const next = store.claimNextPendingRecallJob();
       if (!next) break;
+      if (inFlightHandles.has(next.slotKey)) {
+        // Defensive guard: never run two concurrent HTTP fetches for the same slot.
+        continue;
+      }
       runJob(next);
     }
   }
@@ -742,6 +758,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         threadId: entry.threadId,
         projectId: thread.projectId ?? null,
         providerId: thread.providerId ?? null,
+        environmentId: thread.environmentId ?? null,
         parentThreadId: thread.parentThreadId ?? null,
       });
       if (!resolved.enabled || (!resolved.autoRecall && !oneShotRecall) || targets.length === 0) {
@@ -795,6 +812,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           threadId: entry.threadId,
           projectId: thread.projectId ?? null,
           providerId: thread.providerId ?? null,
+          environmentId: thread.environmentId ?? null,
           parentThreadId: thread.parentThreadId ?? null,
         });
 
@@ -835,7 +853,20 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       let warmLatencyMs: number | null = null;
       let existingLogId: number | null = null;
 
-      if (plan.kind === "prewarmed") {
+      if (plan.kind === "attach-ready-only") {
+        // One-time catch-up for a late Turn-1 recall that finished after Turn 1's wait cap.
+        // Never starts any new HTTP recall on Turns 2+!
+        const claimed =
+          store.claimReadyRecallJob(msgSlot, banksKey) ??
+          store.claimReadyRecallJob(thrSlot, banksKey);
+        if (!claimed) {
+          return;
+        }
+        result = claimed.result;
+        attachLatencyMs = 1;
+        warmLatencyMs = claimed.result.latencyMs;
+        existingLogId = claimed.logId;
+      } else if (plan.kind === "prewarmed") {
         // Case A: Atomic SQLite claim — check this exact queued message's durable cache first,
         // then the thread's idle cache. Survives reloads and makes stealing impossible!
         const claimed =
@@ -1143,6 +1174,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
           threadId: ctx.thread.id,
           projectId: ctx.thread.projectId ?? null,
           providerId,
+          environmentId: ctx.thread.environmentId ?? null,
           parentThreadId: ctx.thread.parentThreadId ?? null,
         });
 
@@ -1168,6 +1200,12 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
       const hasReadyPrewarm =
         qmsgIds.some((id) => store.hasReadyRecallJob(queuedSlotKey(id), banksKey)) ||
         store.hasReadyRecallJob(threadSlotKey(ctx.thread.id), banksKey);
+
+      if (plan.kind === "attach-ready-only") {
+        return hasReadyPrewarm
+          ? { action: "wait", reason: "Attaching late Turn-1 Hindsight memory…" }
+          : { action: "proceed" };
+      }
 
       // One-shot "Recall next turn" always runs synchronously for this turn.
       if (oneShotRecall) {
@@ -1262,6 +1300,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         threadId: thread.id,
         projectId: thread.projectId ?? null,
         providerId: thread.providerId ?? null,
+        environmentId: thread.environmentId ?? null,
         parentThreadId: thread.parentThreadId ?? null,
       });
       if (!resolved.enabled || !resolved.autoRecall || targets.length === 0) return;
@@ -1344,7 +1383,7 @@ export function registerAutoRecallSurface(deps: AutoRecallSurfaceDeps): void {
         await sleepWithAbort(WORKER_SWEEP_INTERVAL_MS, signal);
         if (signal.aborted || disposed) break;
         try {
-          const { expiredLogEntries } = store.recoverRecallJobsOnStartup();
+          const { expiredLogEntries } = store.sweepExpiredRecallJobs();
           for (const exp of expiredLogEntries) {
             markLogStatus(exp.logId, exp.threadId, { status: "expired" });
           }

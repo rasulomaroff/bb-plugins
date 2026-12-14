@@ -2,15 +2,15 @@
   "$schema": "https://getbb.app/schemas/marketplace.schema.json",
   "schemaVersion": 1,
   "name": "rasul-bb-plugins",
-  "displayName": "Rasul's BB Plugins",
-  "description": "Personal BB plugins maintained by Rasul Omaroff.",
+  "displayName": "bb-plugins",
+  "description": "Personal BB plugins collection.",
   "plugins": [
     {
       "id": "hindsight",
       "displayName": "Hindsight",
       "description": "(WIP) Shared long-term memory across every BB agent and machine, backed by Hindsight.",
       "icon": {
-        "url": "./plugins/hindsight/assets/logo.png"
+        "url": "./plugins/hindsight/assets/icon.svg"
       },
       "tags": [
         "memory",
@@ -18,7 +18,7 @@
         "context"
       ],
       "author": {
-        "name": "Rasul Omaroff",
+        "name": "rasulomaroff",
         "github": "rasulomaroff",
         "url": "https://github.com/rasulomaroff"
       },
@@ -44,7 +44,7 @@
         "keyboard"
       ],
       "author": {
-        "name": "Rasul Omaroff",
+        "name": "rasulomaroff",
         "github": "rasulomaroff",
         "url": "https://github.com/rasulomaroff"
       },

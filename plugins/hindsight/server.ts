@@ -22,6 +22,7 @@ export type {
   AutoRecallMode,
   AutoRetainConfig,
   BankRef,
+  BankRuleOverride,
   ConnectionStatus,
   EveryTurnFirstTurnPolicy,
   FirstTurnOnlyPolicy,
@@ -30,6 +31,8 @@ export type {
   HindsightBank,
   HindsightBudget,
   HindsightServerSummary,
+  HostSummary,
+  MatchedRoutingRule,
   MentionBankScope,
   MentionFilterConfig,
   MentionSourceDescriptor,
@@ -37,6 +40,7 @@ export type {
   NewThreadConfigResponse,
   OverviewStatsResponse,
   PluginStateResponse,
+  ProjectSummary,
   ProviderInfoSummary,
   RecallFactType,
   RecallLogEntry,
@@ -51,6 +55,9 @@ export type {
   RetainOutboxSummary,
   RetainToolCallsPolicy,
   RetainWorkerStatus,
+  RoutingRule,
+  RoutingRuleAction,
+  RoutingRuleMatch,
   SecretGuardMode,
   ServerId,
   SubsequentTurnsPolicy,
@@ -91,9 +98,9 @@ export function createHindsightPlugin(options: PluginFactoryOptions = {}) {
     const settings = bb.settings.define({
       autoRecall: {
         type: "boolean",
-        label: "Auto-recall by default",
+        label: "Auto-memory injection by default",
         description:
-          "Default auto-recall state inherited by threads that have no per-thread override.",
+          "Automatically inject Hindsight memory (Recall or Reflect, on Turn 1 only or every turn per schedule below) for threads without a per-thread override.",
         default: true,
       },
       autoRetain: {

@@ -23,6 +23,7 @@ import {
 import { cn } from "@/lib/utils";
 import type { HindsightRpcContract } from "@/shared/rpc";
 import {
+  formatAutoRecallModeLabel,
   formatBankRef,
   formatBankRefLabel,
   formatThreadSummary,
@@ -488,34 +489,38 @@ function InlineBankPicker({
         aria-expanded={expanded}
         className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-muted/50 disabled:cursor-not-allowed"
       >
-        <span className="flex items-center gap-1.5 text-muted-foreground">
+        <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-muted-foreground">
           <span>{label}</span>
           {isOverridden ? (
-            <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal">
+            <Badge variant="outline" className="h-4 shrink-0 px-1 text-[10px] font-normal">
               custom
             </Badge>
           ) : null}
         </span>
 
-        <span className="flex min-w-0 items-center gap-1">
+        <span className="flex min-w-0 flex-1 items-center justify-end gap-1">
           {normalizedSelected.length === 0 ? (
             <span className="truncate text-[11px] text-amber-600 dark:text-amber-400">
               None
             </span>
           ) : (
             <>
-              {normalizedSelected.slice(0, 2).map((ref) => (
-                <Badge
-                  key={ref}
-                  variant="secondary"
-                  className={cn(
-                    "truncate px-1.5 py-0 font-mono text-[10px] font-normal",
-                    normalizedSelected.length === 1 ? "max-w-[11.5rem]" : "max-w-[7rem]",
-                  )}
-                >
-                  {formatBankRefLabel(ref, servers)}
-                </Badge>
-              ))}
+              {normalizedSelected.slice(0, 2).map((ref) => {
+                const display = formatBankRefLabel(ref, servers);
+                return (
+                  <Badge
+                    key={ref}
+                    variant="secondary"
+                    title={display}
+                    className={cn(
+                      "min-w-0 overflow-hidden px-1.5 py-0 font-mono text-[10px] font-normal",
+                      normalizedSelected.length === 1 ? "max-w-full" : "max-w-[7rem]",
+                    )}
+                  >
+                    <span className="truncate">{display}</span>
+                  </Badge>
+                );
+              })}
               {normalizedSelected.length > 2 ? (
                 <span className="shrink-0 text-[10px] text-muted-foreground">
                   +{normalizedSelected.length - 2}
@@ -800,8 +805,16 @@ export function HindsightComposerAction() {
   const isEnabled = resolved?.enabled ?? true;
   const hasOverrides = resolved?.hasAnyOverride ?? false;
   const serverConfigured = Boolean(data?.defaults.hasConfiguredServer);
+  const isFirstTurnOnlyDone = Boolean(
+    data &&
+      data.autoRecall.schedule.kind === "first-turn-only" &&
+      !data.isPendingFirstTurn,
+  );
   const showOneShotButton = Boolean(
-    resolved && serverConfigured && resolved.enabled && !resolved.autoRecall,
+    resolved &&
+      serverConfigured &&
+      resolved.enabled &&
+      (!resolved.autoRecall || isFirstTurnOnlyDone),
   );
   const hasRecallBanks = Boolean(resolved && resolved.recallBanks.length > 0);
   const recallNextTurn = Boolean(showOneShotButton && data?.recallNextTurn);
@@ -944,13 +957,16 @@ export function HindsightComposerAction() {
                             ? "outline"
                             : "secondary"
                       }
+                      title={!resolved.enabled ? "Off" : noBanksSelected ? "No bank" : summary}
                       className={cn(
-                        "h-4 max-w-[10rem] truncate px-1.5 text-[10px] font-normal",
+                        "h-4 max-w-[11rem] min-w-0 overflow-hidden px-1.5 text-[10px] font-normal",
                         noBanksSelected &&
                           "border-amber-500/50 text-amber-600 dark:text-amber-400",
                       )}
                     >
-                      {!resolved.enabled ? "Off" : noBanksSelected ? "No bank" : summary}
+                      <span className="truncate">
+                        {!resolved.enabled ? "Off" : noBanksSelected ? "No bank" : summary}
+                      </span>
                     </Badge>
                   ) : null}
                 </div>
@@ -1021,6 +1037,25 @@ export function HindsightComposerAction() {
                     />
                   </div>
 
+                  {resolved.matchedRules.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                      <Icon name="GitBranch" className="size-3 shrink-0" aria-hidden />
+                      <span>
+                        Matched{" "}
+                        {resolved.matchedRules.length === 1 ? "rule:" : "rules:"}
+                      </span>
+                      {resolved.matchedRules.map((rule) => (
+                        <Badge
+                          key={rule.id}
+                          variant="outline"
+                          className="h-4 border-border/70 px-1.5 text-[10px] font-normal text-foreground"
+                        >
+                          {rule.name}
+                        </Badge>
+                      ))}
+                    </div>
+                  ) : null}
+
                   {/* Independent automation toggles + inline bank pickers */}
                   <div
                     className={cn(
@@ -1029,22 +1064,33 @@ export function HindsightComposerAction() {
                     )}
                   >
                     <div className="flex items-center justify-between gap-3">
-                      <div className="flex items-center gap-1.5 text-muted-foreground">
-                        <Icon name="hindsight/recall" className="size-3.5" aria-hidden />
-                        <span>Auto-recall</span>
-                        {resolved.overridden.autoRecall ? (
-                          <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal">
-                            custom
-                          </Badge>
-                        ) : null}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-muted-foreground">
+                          <Icon name="hindsight/recall" className="size-3.5 shrink-0" aria-hidden />
+                          <span>Auto-memory</span>
+                          {resolved.overridden.autoRecall ? (
+                            <Badge variant="outline" className="h-4 px-1 text-[10px] font-normal">
+                              custom
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="pl-5 text-[10px] text-muted-foreground/80">
+                          {isFirstTurnOnlyDone
+                            ? `${formatAutoRecallModeLabel(data.autoRecall)} · Turn 1 done`
+                            : formatAutoRecallModeLabel(data.autoRecall)}
+                        </div>
                       </div>
                       <Switch
-                        aria-label="Auto-recall for this session"
+                        aria-label="Automatic memory injection for this session"
                         checked={resolved.autoRecall}
                         disabled={!resolved.enabled}
                         onCheckedChange={(checked) =>
                           void patchOverrides({
-                            autoRecall: checked === data.defaults.autoRecall ? null : checked,
+                            autoRecall:
+                              resolved.matchedRules.length === 0 &&
+                              checked === data.defaults.autoRecall
+                                ? null
+                                : checked,
                           })
                         }
                       />
@@ -1066,7 +1112,11 @@ export function HindsightComposerAction() {
                         disabled={!resolved.enabled}
                         onCheckedChange={(checked) =>
                           void patchOverrides({
-                            autoRetain: checked === data.defaults.autoRetain ? null : checked,
+                            autoRetain:
+                              resolved.matchedRules.length === 0 &&
+                              checked === data.defaults.autoRetain
+                                ? null
+                                : checked,
                           })
                         }
                       />
@@ -1094,7 +1144,10 @@ export function HindsightComposerAction() {
                               ? data.autoRecall.applyFirstTurnWaitToChildThreads
                               : true;
                             void patchOverrides({
-                              firstTurnWait: checked === inherited ? null : checked,
+                              firstTurnWait:
+                                resolved.matchedRules.length === 0 && checked === inherited
+                                  ? null
+                                  : checked,
                             });
                           }}
                         />

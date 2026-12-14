@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-hindsight",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "type": "module",
   "description": "Shared long-term memory across every BB agent and machine, backed by Hindsight.",
   "license": "MIT",
@@ -23,9 +23,6 @@
     "description": "Shared long-term memory across every BB agent and machine, backed by Hindsight.",
     "branding": {
       "icon": "./assets/icon.svg",
-      "logo": {
-        "light": "./assets/logo.png"
-      },
       "experimental_icons": {
         "recall": "./assets/scan-search.svg",
         "reflect": "./assets/sparkles.svg"

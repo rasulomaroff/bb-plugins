@@ -15,6 +15,7 @@ import {
   retainOutboxItemSchema,
   retainOutboxStatusSchema,
   retainOutboxSummarySchema,
+  routingRuleSchema,
   serverIdSchema,
   serverUrlSchema,
   threadConfigResponseSchema,
@@ -156,6 +157,18 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: z.object({
       disabledProviders: z.array(z.string()),
+    }),
+  },
+
+  /** Replace the ordered list of per-project / machine / provider routing rules. */
+  setRoutingRules: {
+    input: z
+      .object({
+        rules: z.array(routingRuleSchema).max(64),
+      })
+      .strict(),
+    output: z.object({
+      routingRules: z.array(routingRuleSchema),
     }),
   },
 

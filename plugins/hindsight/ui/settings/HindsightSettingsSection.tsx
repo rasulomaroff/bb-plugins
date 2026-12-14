@@ -47,11 +47,13 @@ import {
   type PluginStateResponse,
   type RecallFactType,
   type RecallSchedule,
+  type RoutingRule,
   type SecretGuardMode,
   type SubsequentTurnsPolicy,
 } from "@/shared/types";
 import { BankMultiSelect } from "../components/BankMultiSelect";
 import { HindsightMark } from "../components/HindsightMark";
+import { RoutingRulesCard } from "./RoutingRulesCard";
 
 function formatFactCount(count: number | null): string | null {
   if (count === null) return null;
@@ -689,7 +691,7 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
         firstTurn:
           strategy === "reflect"
             ? { strategy: "reflect", waitCapMs, fallbackToRecall: true }
-            : { strategy: "recall", waitCapMs, lateDelivery: "drop" },
+            : { strategy: "recall", waitCapMs, lateDelivery: "next-turn" },
       });
     } else {
       const waitCapMs = schedule.firstTurn.waitCapMs;
@@ -733,8 +735,8 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
 
   return (
     <SettingsList
-      title="Auto-Recall Pipeline"
-      description="Automatically injects an agent-only <hindsight-memory> block before eligible turns (invisible in chat). Fact types also apply to hindsight_recall tool defaults."
+      title="Automatic Memory Injection"
+      description="Automatically injects an agent-only <hindsight-memory> block via Recall or Reflect (either on Turn 1 only or every turn). Fact types also apply to hindsight_recall tool defaults."
     >
       <SettingsListItem
         title="Recall schedule"
@@ -810,7 +812,7 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
                           firstTurn:
                             option.value === "reflect"
                               ? { strategy: "reflect", waitCapMs, fallbackToRecall: true }
-                              : { strategy: "recall", waitCapMs, lateDelivery: "drop" },
+                              : { strategy: "recall", waitCapMs, lateDelivery: "next-turn" },
                         });
                       }}
                     >
@@ -861,13 +863,14 @@ function AutoRecallSettingsCard({ config, busy, onSave }: AutoRecallCardProps) {
           {schedule.firstTurn.strategy === "recall" ? (
             <SettingsListItem
               title="If Turn 1 exceeds wait cap"
-              description="Turn 1 releases cleanly at the wait cap. Choose whether late memories are dropped or delivered via an experimental mid-turn steer."
+              description="Turn 1 releases cleanly at the wait cap. Attach late Turn-1 memories on the next turn (one-time catch-up; no new Turn 2+ recalls), steer mid-turn, or drop."
               control={
                 <div className="flex flex-wrap items-center gap-1">
                   {(
                     [
-                      { value: "drop", label: "Drop" },
+                      { value: "next-turn", label: "Next turn" },
                       { value: "mid-turn-steer", label: "Mid-turn steer" },
+                      { value: "drop", label: "Drop" },
                     ] as const
                   ).map((option) => {
                     const active =
@@ -1842,6 +1845,7 @@ export function HindsightSettingsSection() {
   const [syncIntervalMin, setSyncIntervalMin] = useState("15");
   const [savingAutoRecall, setSavingAutoRecall] = useState(false);
   const [savingAutoRetain, setSavingAutoRetain] = useState(false);
+  const [savingRoutingRules, setSavingRoutingRules] = useState(false);
   const [savingProviders, setSavingProviders] = useState(false);
   const [savingMentions, setSavingMentions] = useState(false);
 
@@ -2175,6 +2179,26 @@ export function HindsightSettingsSection() {
     [rpc],
   );
 
+  const handleSaveRoutingRules = useCallback(
+    async (nextRules: RoutingRule[]) => {
+      setSavingRoutingRules(true);
+      try {
+        const { routingRules: saved } = await rpc.call("setRoutingRules", {
+          rules: nextRules,
+        });
+        setState((prev) => (prev ? { ...prev, routingRules: saved } : prev));
+        toast.success("Routing rules updated");
+      } catch (cause) {
+        toast.error(
+          cause instanceof Error ? cause.message : "Failed to update routing rules",
+        );
+      } finally {
+        setSavingRoutingRules(false);
+      }
+    },
+    [rpc],
+  );
+
   useEffect(() => {
     if (state) {
       setSyncIntervalMin(String(state.defaults.serverSyncIntervalMinutes));
@@ -2242,11 +2266,14 @@ export function HindsightSettingsSection() {
   }
 
   const {
+    defaults,
     servers,
     banks,
-    defaults,
     providers,
+    projects,
+    hosts,
     disabledProviders,
+    routingRules,
     mentions,
     mentionSources,
     autoRecall,
@@ -2771,6 +2798,19 @@ export function HindsightSettingsSection() {
           </>
         )}
       </SettingsList>
+
+      <RoutingRulesCard
+        rules={routingRules}
+        projects={projects}
+        hosts={hosts}
+        providers={providers}
+        enabledBanks={enabledBanks}
+        servers={servers}
+        defaultServerId={defaults.defaultServerId}
+        busy={savingRoutingRules}
+        onSave={handleSaveRoutingRules}
+        onRefreshBanks={hasServers ? () => handleFetchBanks() : undefined}
+      />
 
       <AutoRecallSettingsCard
         config={autoRecall}

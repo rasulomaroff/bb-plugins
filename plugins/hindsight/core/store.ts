@@ -19,12 +19,14 @@ import {
   recallLogEntryStatusSchema,
   recallLogItemSchema,
   retainOutboxStatusSchema,
+  routingRuleSchema,
   serverIdSchema,
   slugifyServerId,
   threadOverridesSchema,
   type AutoRecallConfig,
   type AutoRecallMode,
   type AutoRetainConfig,
+  type BankRuleOverride,
   type ConnectionStatus,
   type GlobalRecallSummary,
   type HindsightBank,
@@ -37,6 +39,7 @@ import {
   type RetainOutboxItem,
   type RetainOutboxStatus,
   type RetainOutboxSummary,
+  type RoutingRule,
   type ThreadHindsightOverrides,
 } from "../shared/types.js";
 import type { HindsightWireBank } from "./client.js";
@@ -189,6 +192,7 @@ const KV_DEFAULT_RETAIN_BANKS = "default_retain_banks";
 const KV_SERVER_SYNC_INTERVAL_MINUTES = "server_sync_interval_minutes";
 const KV_DISABLED_BANKS = "disabled_banks";
 const KV_DISABLED_PROVIDERS = "disabled_providers";
+const KV_ROUTING_RULES = "routing_rules";
 const KV_MENTION_CONFIG = "mention_config";
 const KV_AUTO_RECALL_CONFIG = "auto_recall_config";
 const KV_AUTO_RETAIN_CONFIG = "auto_retain_config";
@@ -416,6 +420,8 @@ export interface HindsightStore {
   setServerSyncIntervalMinutes(minutes: number): number;
   getDisabledProviders(): string[];
   setDisabledProviders(providerIds: readonly string[]): string[];
+  getRoutingRules(): RoutingRule[];
+  setRoutingRules(rules: readonly RoutingRule[]): RoutingRule[];
   getMentionConfig(): MentionFilterConfig;
   setMentionConfig(config: MentionFilterConfig): MentionFilterConfig;
   getAutoRecallConfig(): AutoRecallConfig;
@@ -476,6 +482,9 @@ export interface HindsightStore {
   cancelThreadRecallJobs(threadId: string): Array<{ logId: number | null; threadId: string }>;
   hasActiveQueuedRecallJobForThread(threadId: string, nowMs?: number): boolean;
   listActiveQueuedRecallJobs(): StoredRecallJob[];
+  sweepExpiredRecallJobs(nowMs?: number): {
+    expiredLogEntries: Array<{ logId: number; threadId: string }>;
+  };
   recoverRecallJobsOnStartup(nowMs?: number): {
     requeuedCount: number;
     expiredLogEntries: Array<{ logId: number; threadId: string }>;
@@ -1385,6 +1394,71 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
     return normalizeBankRefs(raw.filter((item): item is string => typeof item === "string"));
   }
 
+  function pruneBankOverride(
+    override: BankRuleOverride | undefined,
+    predicate: (ref: string) => boolean,
+    fallbackServerId: string | null,
+  ): BankRuleOverride | undefined {
+    if (!override) return undefined;
+    const filtered = normalizeBankRefs(override.banks, fallbackServerId).filter(predicate);
+    if (override.mode === "append") {
+      return filtered.length > 0 ? { mode: "append", banks: filtered } : undefined;
+    }
+    return { mode: "replace", banks: filtered };
+  }
+
+  function pruneRoutingRules(
+    predicate: (ref: string) => boolean,
+    fallbackServerId: string | null,
+  ): void {
+    const raw = readJson<unknown>(KV_ROUTING_RULES, null);
+    if (!Array.isArray(raw) || raw.length === 0) return;
+    let changed = false;
+    const nextRules: RoutingRule[] = [];
+
+    for (const item of raw) {
+      const parsed = routingRuleSchema.safeParse(item);
+      if (!parsed.success) {
+        changed = true;
+        continue;
+      }
+      const rule = parsed.data;
+      if (rule.action.kind === "disable") {
+        nextRules.push(rule);
+        continue;
+      }
+      const nextRecall = pruneBankOverride(rule.action.recallBanks, predicate, fallbackServerId);
+      const nextRetain = pruneBankOverride(rule.action.retainBanks, predicate, fallbackServerId);
+      const recallChanged =
+        JSON.stringify(nextRecall ?? null) !== JSON.stringify(rule.action.recallBanks ?? null);
+      const retainChanged =
+        JSON.stringify(nextRetain ?? null) !== JSON.stringify(rule.action.retainBanks ?? null);
+      if (!recallChanged && !retainChanged) {
+        nextRules.push(rule);
+        continue;
+      }
+      changed = true;
+      const nextAction = {
+        kind: "configure" as const,
+        ...(rule.action.autoRecall !== undefined ? { autoRecall: rule.action.autoRecall } : {}),
+        ...(rule.action.autoRetain !== undefined ? { autoRetain: rule.action.autoRetain } : {}),
+        ...(rule.action.firstTurnWait !== undefined
+          ? { firstTurnWait: rule.action.firstTurnWait }
+          : {}),
+        ...(nextRecall ? { recallBanks: nextRecall } : {}),
+        ...(nextRetain ? { retainBanks: nextRetain } : {}),
+      };
+      const validated = routingRuleSchema.safeParse({ ...rule, action: nextAction });
+      if (validated.success) {
+        nextRules.push(validated.data);
+      }
+    }
+
+    if (changed) {
+      writeJson(KV_ROUTING_RULES, nextRules);
+    }
+  }
+
   function pruneRefFromSettings(targetRef: string): void {
     const fallbackServerId = getDefaultServerId();
     for (const key of [KV_DEFAULT_RECALL_BANKS, KV_DEFAULT_RETAIN_BANKS]) {
@@ -1417,6 +1491,8 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
         }
       }
     }
+
+    pruneRoutingRules((ref) => ref !== targetRef, fallbackServerId);
   }
 
   function pruneServerFromBankList(refs: readonly string[], serverId: string): string[] {
@@ -1566,6 +1642,11 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       if (nextDisabled.length !== prevDisabled.length) {
         writeJson(KV_DISABLED_BANKS, nextDisabled);
       }
+      const fallbackServerId = nextDefaultServerId;
+      pruneRoutingRules((ref) => {
+        const parsed = parseBankRef(ref, fallbackServerId);
+        return !parsed || parsed.serverId !== serverId;
+      }, fallbackServerId);
 
       return { deleted: true, nextDefaultServerId };
     },
@@ -1711,6 +1792,80 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       return normalized;
     },
 
+    getRoutingRules(): RoutingRule[] {
+      const raw = readJson<unknown>(KV_ROUTING_RULES, []);
+      if (!Array.isArray(raw)) return [];
+      const fallbackServerId = getDefaultServerId();
+      const out: RoutingRule[] = [];
+      for (const item of raw) {
+        const parsed = routingRuleSchema.safeParse(item);
+        if (!parsed.success) continue;
+        const rule = parsed.data;
+        if (rule.action.kind === "configure") {
+          const nextRecall = rule.action.recallBanks
+            ? {
+                ...rule.action.recallBanks,
+                banks: normalizeBankRefs(rule.action.recallBanks.banks, fallbackServerId),
+              }
+            : undefined;
+          const nextRetain = rule.action.retainBanks
+            ? {
+                ...rule.action.retainBanks,
+                banks: normalizeBankRefs(rule.action.retainBanks.banks, fallbackServerId),
+              }
+            : undefined;
+          out.push({
+            ...rule,
+            action: {
+              ...rule.action,
+              ...(nextRecall ? { recallBanks: nextRecall as BankRuleOverride } : {}),
+              ...(nextRetain ? { retainBanks: nextRetain as BankRuleOverride } : {}),
+            },
+          });
+        } else {
+          out.push(rule);
+        }
+      }
+      return out;
+    },
+
+    setRoutingRules(rules: readonly RoutingRule[]): RoutingRule[] {
+      const fallbackServerId = getDefaultServerId();
+      const seenIds = new Set<string>();
+      const normalized: RoutingRule[] = [];
+      for (const raw of rules) {
+        const parsed = routingRuleSchema.parse(raw);
+        if (seenIds.has(parsed.id)) continue;
+        seenIds.add(parsed.id);
+        if (parsed.action.kind === "configure") {
+          const nextRecall = parsed.action.recallBanks
+            ? {
+                ...parsed.action.recallBanks,
+                banks: normalizeBankRefs(parsed.action.recallBanks.banks, fallbackServerId),
+              }
+            : undefined;
+          const nextRetain = parsed.action.retainBanks
+            ? {
+                ...parsed.action.retainBanks,
+                banks: normalizeBankRefs(parsed.action.retainBanks.banks, fallbackServerId),
+              }
+            : undefined;
+          normalized.push({
+            ...parsed,
+            action: {
+              ...parsed.action,
+              ...(nextRecall ? { recallBanks: nextRecall as BankRuleOverride } : {}),
+              ...(nextRetain ? { retainBanks: nextRetain as BankRuleOverride } : {}),
+            },
+          });
+        } else {
+          normalized.push(parsed);
+        }
+      }
+      writeJson(KV_ROUTING_RULES, normalized);
+      return normalized;
+    },
+
     getMentionConfig(): MentionFilterConfig {
       const raw = readJson<unknown>(KV_MENTION_CONFIG, null);
       if (!raw) return DEFAULT_MENTION_CONFIG;
@@ -1798,6 +1953,18 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
     updateRecallLog(id: number, patch: UpdateRecallLogPatch): RecallLogEntry | null {
       const existing = selectRecallLogByIdStmt.get(id);
       if (!existing) return null;
+      // State-machine invariant: a delivered recall (`injected` or `steered`) is terminal
+      // and must never be downgraded to `superseded`, `expired`, `warming`, or `prewarmed`.
+      const isTerminalDelivered =
+        existing.status === "injected" || existing.status === "steered";
+      if (
+        isTerminalDelivered &&
+        patch.status !== undefined &&
+        patch.status !== "injected" &&
+        patch.status !== "steered"
+      ) {
+        return mapRecallLogRow(existing);
+      }
       const now = new Date().toISOString();
       const nextStatus = patch.status ?? existing.status;
       updateRecallLogStmt.run(
@@ -2190,8 +2357,7 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       return selectActiveQueuedRecallJobsStmt.all().map(mapRecallJobRow);
     },
 
-    recoverRecallJobsOnStartup(nowMs = Date.now()): {
-      requeuedCount: number;
+    sweepExpiredRecallJobs(nowMs = Date.now()): {
       expiredLogEntries: Array<{ logId: number; threadId: string }>;
     } {
       const nowIso = new Date(nowMs).toISOString();
@@ -2199,14 +2365,25 @@ export function createHindsightStore(db: PluginDb, migrate: MigrateFn): Hindsigh
       if (expired.length > 0) {
         expireRecallJobsStmt.run(nowIso, nowIso);
       }
-      const requeued = requeueInterruptedRecallJobsStmt.run(nowIso, nowIso);
       const pruneBefore = new Date(nowMs - 24 * 60 * 60 * 1000).toISOString();
       pruneOldTerminalRecallJobsStmt.run(pruneBefore);
       return {
-        requeuedCount: Number(requeued.changes ?? 0),
         expiredLogEntries: expired
           .filter((r) => r.log_id !== null)
           .map((r) => ({ logId: r.log_id!, threadId: r.thread_id })),
+      };
+    },
+
+    recoverRecallJobsOnStartup(nowMs = Date.now()): {
+      requeuedCount: number;
+      expiredLogEntries: Array<{ logId: number; threadId: string }>;
+    } {
+      const nowIso = new Date(nowMs).toISOString();
+      const { expiredLogEntries } = this.sweepExpiredRecallJobs(nowMs);
+      const requeued = requeueInterruptedRecallJobsStmt.run(nowIso, nowIso);
+      return {
+        requeuedCount: Number(requeued.changes ?? 0),
+        expiredLogEntries,
       };
     },
 

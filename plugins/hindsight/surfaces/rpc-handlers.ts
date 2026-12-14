@@ -4,6 +4,7 @@ import { getMentionSourceDescriptors } from "../core/mentions.js";
 import {
   buildMetadataUpdate,
   parseThreadOverrides,
+  resolveHostIdForEnvironment,
   resolveThreadConfig,
   THREAD_METADATA_KEYS,
 } from "../core/routing.js";
@@ -18,7 +19,9 @@ import {
   type ConnectionStatus,
   type GlobalDefaults,
   type HindsightBudget,
+  type HostSummary,
   type NewThreadConfigResponse,
+  type ProjectSummary,
   type ProviderInfoSummary,
   type ThreadConfigResponse,
   type ThreadHindsightOverrides,
@@ -171,13 +174,34 @@ export function registerRpcSurface({
   async function buildNewThreadConfigResponse(
     projectId: string | null,
     explicitOverrides?: ThreadHindsightOverrides,
+    signal?: AbortSignal,
   ): Promise<NewThreadConfigResponse> {
     const defaults = await readDefaults();
     const autoRecall = store.getAutoRecallConfig();
     const overrides = explicitOverrides ?? store.getPendingNewThreadOverrides(projectId);
+    const routingRules = store.getRoutingRules();
+    let providerId: string | null = null;
+    let hostId: string | null = null;
+    if (projectId && routingRules.length > 0) {
+      const exec = await Promise.resolve()
+        .then(() => bb.sdk.projects.newThreadExecution({ projectId, signal }))
+        .catch(() => null);
+      if (exec) {
+        providerId = typeof exec.providerId === "string" ? exec.providerId : null;
+        if ("hostId" in exec && typeof (exec as { hostId?: unknown }).hostId === "string") {
+          hostId = (exec as { hostId: string }).hostId;
+        }
+      }
+    }
     const resolved = resolveThreadConfig(defaults, overrides, {
       isChildThread: false,
       applyFirstTurnWaitToChildThreads: autoRecall.applyFirstTurnWaitToChildThreads,
+      routingRules,
+      target: {
+        projectId,
+        hostId,
+        providerId,
+      },
     });
     return {
       projectId,
@@ -205,6 +229,7 @@ export function registerRpcSurface({
         .then(() => bb.sdk.threads.get({ threadId, signal }))
         .catch(() => null),
     ]);
+    const hostId = await resolveHostIdForEnvironment(bb, thread?.environmentId, signal);
     const autoRecall = store.getAutoRecallConfig();
     const isPendingFirstTurn = thread?.status === "pending";
     const isChildThread = Boolean(thread?.parentThreadId);
@@ -212,6 +237,12 @@ export function registerRpcSurface({
     const resolved = resolveThreadConfig(defaults, overrides, {
       isChildThread,
       applyFirstTurnWaitToChildThreads: autoRecall.applyFirstTurnWaitToChildThreads,
+      routingRules: store.getRoutingRules(),
+      target: {
+        projectId: thread?.projectId ?? null,
+        hostId,
+        providerId: thread?.providerId ?? null,
+      },
     });
     return {
       threadId,
@@ -237,6 +268,37 @@ export function registerRpcSurface({
           available: Boolean(p.available),
         }))
         .sort((a, b) => a.displayName.localeCompare(b.displayName));
+    } catch {
+      return [];
+    }
+  }
+
+  async function readProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
+    try {
+      const list = await bb.sdk.projects.list({ signal });
+      return list
+        .map((p) => ({
+          id: p.id,
+          name: p.name || p.id,
+          kind: p.kind === "personal" ? ("personal" as const) : ("standard" as const),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return [];
+    }
+  }
+
+  async function readHosts(signal?: AbortSignal): Promise<HostSummary[]> {
+    try {
+      const list = await bb.sdk.hosts.list({ signal });
+      return list
+        .map((h) => ({
+          id: h.id,
+          name: h.name || h.id,
+          status:
+            h.status === "disconnected" ? ("disconnected" as const) : ("connected" as const),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
     } catch {
       return [];
     }
@@ -338,16 +400,21 @@ export function registerRpcSurface({
 
   bb.rpc.register(rpcContract, {
     async getState(_input, context) {
-      const [defaults, providers] = await Promise.all([
+      const [defaults, providers, projects, hosts] = await Promise.all([
         readDefaults(),
         readProviders(context.experimental_signal),
+        readProjects(context.experimental_signal),
+        readHosts(context.experimental_signal),
       ]);
       return {
         defaults,
         servers: registry.listServerSummaries(),
         banks: store.getBanks(undefined, { includeDisabled: true }),
         providers,
+        projects,
+        hosts,
         disabledProviders: store.getDisabledProviders(),
+        routingRules: store.getRoutingRules(),
         mentions: store.getMentionConfig(),
         mentionSources: getMentionSourceDescriptors(),
         autoRecall: store.getAutoRecallConfig(),
@@ -557,6 +624,14 @@ export function registerRpcSurface({
         reason: "disabled-providers-updated",
       });
       return { disabledProviders: saved };
+    },
+
+    async setRoutingRules({ rules }) {
+      const saved = store.setRoutingRules(rules);
+      bb.realtime.publish(REALTIME_CHANNELS.STATE_UPDATED, {
+        reason: "routing-rules-updated",
+      });
+      return { routingRules: saved };
     },
 
     async setMentionConfig(input) {

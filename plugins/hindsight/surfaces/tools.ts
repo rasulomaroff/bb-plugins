@@ -5,7 +5,11 @@ import {
   type HindsightPageNode,
   type HindsightRecallItem,
 } from "../core/client.js";
-import { parseThreadOverrides, resolveThreadConfig } from "../core/routing.js";
+import {
+  parseThreadOverrides,
+  resolveHostIdForEnvironment,
+  resolveThreadConfig,
+} from "../core/routing.js";
 import type { ResolvedBankTarget, ServerRegistry } from "../core/servers.js";
 import type { HindsightStore } from "../core/store.js";
 import {
@@ -128,10 +132,16 @@ export function registerToolsSurface({
     settings: RuntimeSettingsSnapshot;
   }> {
     const trimmedExplicit = explicitBank?.trim();
-    const [settings, rawMetadata] = await Promise.all([
+    const [settings, rawMetadata, thread] = await Promise.all([
       readSettings(),
-      bb.sdk.threads.getPluginMetadata({ threadId, signal }).catch(() => ({})),
+      Promise.resolve()
+        .then(() => bb.sdk.threads.getPluginMetadata({ threadId, signal }))
+        .catch(() => ({})),
+      Promise.resolve()
+        .then(() => bb.sdk.threads.get({ threadId, signal }))
+        .catch(() => null),
     ]);
+    const hostId = await resolveHostIdForEnvironment(bb, thread?.environmentId, signal);
     const servers = registry.listServerSummaries();
     const defaultServer = store.getDefaultServer();
     const defaultBanks = store.getDefaultBanks();
@@ -150,6 +160,14 @@ export function registerToolsSurface({
         serverSyncIntervalMinutes: store.getServerSyncIntervalMinutes(),
       },
       parseThreadOverrides(rawMetadata),
+      {
+        routingRules: store.getRoutingRules(),
+        target: {
+          projectId: thread?.projectId ?? null,
+          hostId,
+          providerId: thread?.providerId ?? null,
+        },
+      },
     );
 
     const rawRefs = trimmedExplicit
@@ -751,7 +769,21 @@ export function registerToolsSurface({
         serverSyncIntervalMinutes: store.getServerSyncIntervalMinutes(),
       },
       overrides,
+      {
+        isChildThread: Boolean(context.thread.parentThreadId),
+        applyFirstTurnWaitToChildThreads:
+          store.getAutoRecallConfig().applyFirstTurnWaitToChildThreads,
+        routingRules: store.getRoutingRules(),
+        target: {
+          projectId: context.project.id,
+          hostId: context.host?.id ?? null,
+          providerId: context.provider.id,
+        },
+      },
     );
+    if (!resolved.enabled) {
+      return { tools: [], skills: [] };
+    }
 
     const recallLabels = resolved.recallBanks.map((ref) => formatBankRefLabel(ref, servers));
     const retainLabels = resolved.retainBanks.map((ref) => formatBankRefLabel(ref, servers));
